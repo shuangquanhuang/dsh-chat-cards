@@ -1,6 +1,6 @@
-# DSH 聊天预览
+# DSH 聊天卡片
 
-![DSH 聊天预览：模型只填数据，卡片由插件画好。右侧是家谱树和网站运营看板](docs/images/hero.png)
+![DSH 聊天卡片：模型只填数据，卡片由插件画好。右侧是家谱树和网站运营看板](docs/images/hero.png)
 
 **让 AI 给你选项和表单，但不让它替你按下发送。**
 
@@ -13,7 +13,7 @@
 需要 DSH 0.3.0-rc.2 或更高版本。桌面版用户运行：
 
 ```bash
-dsh plugin --profile desktop add https://github.com/shuangquanhuang/dsh-interactive-chat-preview/releases/latest/download/dsh-interactive-chat-preview.tgz
+dsh plugin --profile desktop add https://github.com/shuangquanhuang/dsh-chat-cards/releases/latest/download/dsh-chat-cards.tgz
 ```
 
 网页版把 `desktop` 换成你的 profile 名称，通常是 `web`。安装后重启 DSH，然后对模型说“用卡片画一张组织架构图”。
@@ -21,7 +21,7 @@ dsh plugin --profile desktop add https://github.com/shuangquanhuang/dsh-interact
 更新时重新运行同一条命令。卸载：
 
 ```bash
-dsh plugin --profile desktop remove dsh-interactive-chat-preview
+dsh plugin --profile desktop remove dsh-chat-cards
 ```
 
 ## 为什么用它
@@ -96,7 +96,7 @@ models:
 默认没有任何操作。在 DSH 配置的 `cordis.patch.yml` 里为本插件写 `config`，重启后生效：
 
 ```yaml
-- id: dsh-interactive-chat-preview
+- id: dsh-chat-cards
   config:
     theme: ocean            # 可选：rich 卡片的默认主题
     operations:

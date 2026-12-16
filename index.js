@@ -1,7 +1,7 @@
 import { normalizePreview, THEMES, TOOL_NAME } from './protocol.js';
 import { describeOperations, mountOperations, readOperations, resolveOperations } from './operations.js';
 
-export const name = 'dsh-interactive-chat-preview';
+export const name = 'dsh-chat-cards';
 export const inject = ['tools'];
 
 const schema = {

@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-interactive-chat-preview',
+  id: 'dsh-chat-cards',
   factory(require) {
     const { createElement: h, useId, useEffect, useMemo, useRef, useState, useSyncExternalStore } = require('react');
 const TOOL_NAME = 'show_chat_preview';
@@ -1410,7 +1410,7 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en', vi
 }
 
 
-    const name = 'dsh-interactive-chat-preview';
+    const name = 'dsh-chat-cards';
     const dictionaries = {
       en: {
         open: 'Open HTML preview', close: 'Close preview', confirm: 'Send this message', cancel: 'Cancel',

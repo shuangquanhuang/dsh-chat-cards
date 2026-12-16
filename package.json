@@ -1,14 +1,14 @@
 {
-  "name": "dsh-interactive-chat-preview",
-  "version": "1.0.0",
+  "name": "dsh-chat-cards",
+  "version": "1.1.0",
   "description": "Interactive cards below DSH replies: built-in trees, charts, comparisons and forms, with the exact message shown before sending.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shuangquanhuang/dsh-interactive-chat-preview.git"
+    "url": "git+https://github.com/shuangquanhuang/dsh-chat-cards.git"
   },
-  "homepage": "https://github.com/shuangquanhuang/dsh-interactive-chat-preview#readme",
-  "bugs": "https://github.com/shuangquanhuang/dsh-interactive-chat-preview/issues",
+  "homepage": "https://github.com/shuangquanhuang/dsh-chat-cards#readme",
+  "bugs": "https://github.com/shuangquanhuang/dsh-chat-cards/issues",
   "keywords": [
     "dsh",
     "dsh-plugin",
