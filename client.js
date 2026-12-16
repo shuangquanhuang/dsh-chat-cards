@@ -1090,7 +1090,18 @@ function previewBootstrap({ html, actions, token, channel, writable, emptyLabel 
   }
 }
 
-function richBootstrap({ html, actions, autoActions, fields, blocks, charts, palette, state, limits, token, channel, writable, emptyLabel }, drawChart, drawBlock) {
+/** Freeze the form while its values are being confirmed or after they were sent. Runs inside the frame. */
+function applyLock({ locked, done }, inputs, buttons, writable) {
+  for (const [input, disabled] of inputs) {
+    input.toggleAttribute('data-locked', locked);
+    // Read-only text can still be selected and copied. Other controls have no read-only mode.
+    if (input.type === 'text' || input.type === 'number') input.readOnly = locked;
+    else input.disabled = locked || disabled;
+  }
+  for (const [button, id] of buttons) button.disabled = !writable || done.includes(id);
+}
+
+function richBootstrap({ html, actions, autoActions, fields, blocks, charts, palette, state, limits, token, channel, writable, emptyLabel }, drawChart, drawBlock, applyLock) {
   const tags = new Set(('article aside b blockquote br button caption code dd details div dl dt em '
     + 'figcaption figure h1 h2 h3 h4 hr i input kbd label li ol output p pre s section small span strong '
     + 'style summary table tbody td th thead tr ul').split(' '));
@@ -1105,6 +1116,7 @@ function richBootstrap({ html, actions, autoActions, fields, blocks, charts, pal
   const pendingCharts = new Map(charts.map(chart => [chart.id, chart]));
   const pendingBlocks = new Map(blocks.map(block => [block.id, block]));
   const unplacedActions = new Set(labels.keys());
+  const buttons = [];
 
   function collectValues() {
     const values = {};
@@ -1136,6 +1148,7 @@ function richBootstrap({ html, actions, autoActions, fields, blocks, charts, pal
       parent.postMessage({ channel, token, action: id, ...(values ? { values } : {}) }, '*');
     });
     unplacedActions.delete(id);
+    buttons.push([element, id]);
     return element;
   }
 
@@ -1279,6 +1292,11 @@ function richBootstrap({ html, actions, autoActions, fields, blocks, charts, pal
     root.append(row);
   }
 
+  const inputs = [...controls.values()].flat().map(input => [input, input.disabled]);
+  window.addEventListener('message', ({ source, data }) => {
+    if (source === parent && data?.channel === channel && data.token === token && data.lock) applyLock(data.lock, inputs, buttons, writable);
+  });
+
   const viewControls = [...root.querySelectorAll('input, details')];
   const isToggle = element => element.type === 'radio' || element.type === 'checkbox';
   const readState = () => viewControls.map(element => (element.localName === 'details' ? element.open
@@ -1364,7 +1382,9 @@ const RICH_STYLE = `
       .dsh-field legend, .dsh-field > span { font-weight: 600; padding: 0; margin-bottom: 4px; }
       .dsh-field input:not([type=radio], [type=checkbox]), .dsh-actions button { font: inherit; padding: 6px 10px; border-radius: 8px;
         border: 1px solid var(--dsh-border); background: var(--dsh-page); color: var(--dsh-fg); max-width: 100%; box-sizing: border-box; }
-      .dsh-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }`;
+      .dsh-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+      main input[data-locked], main label:has(input[data-locked]), main button:disabled { cursor: not-allowed; }
+      main input[data-locked]:not([type=radio], [type=checkbox]), main button:disabled { opacity: .6; }`;
 
 function framePayload(preview, token, writable, emptyLabel, { theme = null, state = null } = {}) {
   return JSON.stringify({
@@ -1393,7 +1413,7 @@ function richDocument(preview, token, writable, emptyLabel, language = 'en', vie
     </style></head><body><main></main><script nonce="${token}">
       const payload = ${payload};
       (${themeBootstrap.toString()})(payload);
-      (${richBootstrap.toString()})(payload, ${chartElement.toString()}, ${blockElement.toString()});
+      (${richBootstrap.toString()})(payload, ${chartElement.toString()}, ${blockElement.toString()}, ${applyLock.toString()});
     </script></body></html>`;
 }
 
@@ -1527,7 +1547,7 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en', vi
       return h('button', { type: 'button', style: buttonStyle, onClick, disabled, ...options }, label);
     }
 
-    function HtmlFrame({ preview, writable, access, onAction, onResize, t, language, height, stateKey }) {
+    function HtmlFrame({ preview, writable, access, onAction, onResize, t, language, height, stateKey, lock }) {
       const iframe = useRef(null);
       const tokenRef = useRef(null);
       const tokenWritable = useRef(null);
@@ -1543,6 +1563,13 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en', vi
       function sendTheme() {
         iframe.current?.contentWindow?.postMessage({ channel: CHANNEL, token: tokenRef.current, theme: readTheme() }, '*');
       }
+      // Compared as text, so an unrelated render sends nothing.
+      const lockKey = JSON.stringify(lock);
+      function sendLock() {
+        if (preview.kind !== 'rich') return;
+        iframe.current?.contentWindow?.postMessage({ channel: CHANNEL, token: tokenRef.current, lock: JSON.parse(lockKey) }, '*');
+      }
+      useEffect(sendLock, [lockKey]);
       useEffect(() => {
         if (typeof window.MutationObserver !== 'function') return undefined;
         const observer = new window.MutationObserver(sendTheme);
@@ -1564,7 +1591,7 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en', vi
         return () => window.removeEventListener('message', receive);
       }, [token, preview, access, onAction, onResize, stateKey]);
       return h('iframe', {
-        title: preview.title, ref: iframe, sandbox: 'allow-scripts', referrerPolicy: 'no-referrer', srcDoc, onLoad: sendTheme,
+        title: preview.title, ref: iframe, sandbox: 'allow-scripts', referrerPolicy: 'no-referrer', srcDoc, onLoad() { sendTheme(); sendLock(); },
         style: { display: 'block', width: '100%', height: preview.kind === 'rich' ? height : 240, border: 0, marginTop: 8 },
       });
     }
@@ -1788,6 +1815,14 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en', vi
             : shownState === 'sending' || shownState === 'failed' ? t(shownState)
             : shownState ? `${t(shownState)} · ${shownAction.label}` : '';
           const untouched = launching === null && !activity?.operations.size && !preview.actions.some(action => sendState(action.id).blocked);
+          /** Actions that cannot run again now. */
+          const done = preview.actions.filter(action => {
+            if (!action.operation) return sendState(action.id).blocked;
+            const state = activity?.operations.get(action.id);
+            return launching === action.id || Boolean(state?.busy) || !OPERATION_PHASES.run.includes(state?.phase ?? 'idle');
+          }).map(action => action.id);
+          // The form keeps showing what was submitted. Canceling, a failed send or a withdrawn message opens it again.
+          const lock = { locked: superseded || pending !== null || done.length > 0, done };
           const isHtml = preview.kind === 'html';
           const isRich = preview.kind === 'rich';
           function toggle() {
@@ -1811,16 +1846,13 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en', vi
           !isRich && !dismissed && (isHtml || usable) && h('div', { style: rowStyle }, isHtml
             ? button(t(open ? 'close' : 'open'), toggle, false, { ref: openControl, 'aria-expanded': open, 'aria-controls': frameRegion })
             : preview.actions.map(action => {
-              const operation = activity?.operations.get(action.id);
-              const disabled = !writable || (action.operation
-                ? !commandable || launching !== null || Boolean(operation?.busy) || !OPERATION_PHASES.run.includes(operation?.phase ?? 'idle')
-                : sendState(action.id).blocked);
+              const disabled = !writable || done.includes(action.id) || Boolean(action.operation && (!commandable || launching !== null));
               return button(action.label, event => {
                 if (action.label === action.message && !action.operation) attemptSend(action);
                 else selectAction(action, event.currentTarget);
               }, disabled, { key: action.id, 'aria-disabled': disabled });
             })),
-          (isHtml || isRich) && !dismissed && h('div', { id: frameRegion, hidden: isHtml && !open }, (isRich || open) && h(HtmlFrame, { preview, writable, t,
+          (isHtml || isRich) && !dismissed && h('div', { id: frameRegion, hidden: isHtml && !open }, (isRich || open) && h(HtmlFrame, { preview, writable, t, lock,
             access, height: frameHeight, stateKey: JSON.stringify([binding.sessionId, cardSeq]), onResize: isRich ? setFrameHeight : undefined,
             language: t('open') === dictionaries.zh.open ? 'zh' : 'en',
             onAction: selectAction })),

@@ -111,7 +111,7 @@ window.__ModuleLoader__.load({
       return h('button', { type: 'button', style: buttonStyle, onClick, disabled, ...options }, label);
     }
 
-    function HtmlFrame({ preview, writable, access, onAction, onResize, t, language, height, stateKey }) {
+    function HtmlFrame({ preview, writable, access, onAction, onResize, t, language, height, stateKey, lock }) {
       const iframe = useRef(null);
       const tokenRef = useRef(null);
       const tokenWritable = useRef(null);
@@ -127,6 +127,13 @@ window.__ModuleLoader__.load({
       function sendTheme() {
         iframe.current?.contentWindow?.postMessage({ channel: CHANNEL, token: tokenRef.current, theme: readTheme() }, '*');
       }
+      // Compared as text, so an unrelated render sends nothing.
+      const lockKey = JSON.stringify(lock);
+      function sendLock() {
+        if (preview.kind !== 'rich') return;
+        iframe.current?.contentWindow?.postMessage({ channel: CHANNEL, token: tokenRef.current, lock: JSON.parse(lockKey) }, '*');
+      }
+      useEffect(sendLock, [lockKey]);
       useEffect(() => {
         if (typeof window.MutationObserver !== 'function') return undefined;
         const observer = new window.MutationObserver(sendTheme);
@@ -148,7 +155,7 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('message', receive);
       }, [token, preview, access, onAction, onResize, stateKey]);
       return h('iframe', {
-        title: preview.title, ref: iframe, sandbox: 'allow-scripts', referrerPolicy: 'no-referrer', srcDoc, onLoad: sendTheme,
+        title: preview.title, ref: iframe, sandbox: 'allow-scripts', referrerPolicy: 'no-referrer', srcDoc, onLoad() { sendTheme(); sendLock(); },
         style: { display: 'block', width: '100%', height: preview.kind === 'rich' ? height : 240, border: 0, marginTop: 8 },
       });
     }
@@ -372,6 +379,14 @@ window.__ModuleLoader__.load({
             : shownState === 'sending' || shownState === 'failed' ? t(shownState)
             : shownState ? `${t(shownState)} · ${shownAction.label}` : '';
           const untouched = launching === null && !activity?.operations.size && !preview.actions.some(action => sendState(action.id).blocked);
+          /** Actions that cannot run again now. */
+          const done = preview.actions.filter(action => {
+            if (!action.operation) return sendState(action.id).blocked;
+            const state = activity?.operations.get(action.id);
+            return launching === action.id || Boolean(state?.busy) || !OPERATION_PHASES.run.includes(state?.phase ?? 'idle');
+          }).map(action => action.id);
+          // The form keeps showing what was submitted. Canceling, a failed send or a withdrawn message opens it again.
+          const lock = { locked: superseded || pending !== null || done.length > 0, done };
           const isHtml = preview.kind === 'html';
           const isRich = preview.kind === 'rich';
           function toggle() {
@@ -395,16 +410,13 @@ window.__ModuleLoader__.load({
           !isRich && !dismissed && (isHtml || usable) && h('div', { style: rowStyle }, isHtml
             ? button(t(open ? 'close' : 'open'), toggle, false, { ref: openControl, 'aria-expanded': open, 'aria-controls': frameRegion })
             : preview.actions.map(action => {
-              const operation = activity?.operations.get(action.id);
-              const disabled = !writable || (action.operation
-                ? !commandable || launching !== null || Boolean(operation?.busy) || !OPERATION_PHASES.run.includes(operation?.phase ?? 'idle')
-                : sendState(action.id).blocked);
+              const disabled = !writable || done.includes(action.id) || Boolean(action.operation && (!commandable || launching !== null));
               return button(action.label, event => {
                 if (action.label === action.message && !action.operation) attemptSend(action);
                 else selectAction(action, event.currentTarget);
               }, disabled, { key: action.id, 'aria-disabled': disabled });
             })),
-          (isHtml || isRich) && !dismissed && h('div', { id: frameRegion, hidden: isHtml && !open }, (isRich || open) && h(HtmlFrame, { preview, writable, t,
+          (isHtml || isRich) && !dismissed && h('div', { id: frameRegion, hidden: isHtml && !open }, (isRich || open) && h(HtmlFrame, { preview, writable, t, lock,
             access, height: frameHeight, stateKey: JSON.stringify([binding.sessionId, cardSeq]), onResize: isRich ? setFrameHeight : undefined,
             language: t('open') === dictionaries.zh.open ? 'zh' : 'en',
             onAction: selectAction })),

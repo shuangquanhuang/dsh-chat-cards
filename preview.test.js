@@ -7,7 +7,7 @@ import {
   CHANNEL, TOOL_NAME, normalizePreview, collectPreviews, readFrameAction, readFrameHeight, readFrameState, composeMessage,
   collectActivity, collectTruncations, requestIdFor, displayCommand,
 } from './protocol.js';
-import { frameDocument, themeBootstrap } from './frame.js';
+import { applyLock, frameDocument, themeBootstrap } from './frame.js';
 
 const first = { id: 'summary', label: '摘要', message: '请给摘要' };
 const second = { id: 'detail', label: '详细', message: '请详细解释' };
@@ -235,7 +235,7 @@ function createRenderRuntime() {
     }
     if (!fiber.dom) {
       fiber.dom = {
-        tag: fiber.type, props: fiber.props, contentWindow: fiber.type === 'iframe' ? {} : undefined,
+        tag: fiber.type, props: fiber.props, contentWindow: fiber.type === 'iframe' ? { posted: [], postMessage(data) { this.posted.push(data); } } : undefined,
         focus() {},
       };
     }
@@ -1412,6 +1412,47 @@ test('a sent action stays sent after a reload, and its request id lets the host 
   reopened.runtime.flush();
   assert.notEqual(reopened.status(scope()), before);
   assert.equal(reopened.button(scope(), second.label).props.disabled, false);
+});
+
+test('the form is frozen while it is confirmed and after it was sent, and opens again when nothing was sent', async () => {
+  const entries = nativeCardEntries({ ...decision, actions: [first, second] });
+  const ui = mountPlugin({ entries });
+  const { card, send } = frameTools(ui, decision.title);
+  const lock = () => JSON.stringify(ui.iframe(card()).dom.contentWindow.posted.filter(data => data.lock).at(-1).lock);
+  const state = (locked, ...done) => JSON.stringify({ locked, done });
+  assert.equal(lock(), state(false));
+  send({ action: first.id, values: decisionValues });
+  assert.equal(lock(), state(true), 'the form matches the text being confirmed');
+  ui.runtime.click(ui.button(card(), ui.t('cancel')));
+  await ui.settle();
+  assert.equal(lock(), state(false));
+  send({ action: first.id, values: decisionValues });
+  ui.runtime.click(ui.button(card(), ui.t('confirm')));
+  await ui.settle();
+  assert.equal(lock(), state(true, first.id), 'other actions stay available with the same values');
+
+  // The session log decides after a reload, and a withdrawn message opens the form again.
+  const reopened = mountPlugin({ entries: [...entries, sent(10, 2)] });
+  const reopenedLock = () => JSON.stringify(reopened.iframe(reopened.card(decision.title)).dom.contentWindow.posted.filter(data => data.lock).at(-1).lock);
+  assert.equal(reopenedLock(), state(true, first.id));
+  reopened.host.eventSource.replace([...entries, sent(10, 2),
+    makeEvent(12, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' })]);
+  reopened.runtime.flush();
+  assert.equal(reopenedLock(), state(false));
+});
+
+test('locking makes text read-only, disables other inputs and sent buttons, and fully reverses', () => {
+  const input = (type, disabled = false) => ({ type, disabled, readOnly: false, toggleAttribute(name, on) { this[name] = on; } });
+  const [text, radio, fixed] = [input('text'), input('radio'), input('checkbox', true)];
+  const [submit, other] = [{}, {}];
+  const apply = (lock, writable = true) => applyLock(lock, [[text, false], [radio, false], [fixed, true]], [[submit, 'go'], [other, 'ask']], writable);
+  const look = () => [text.readOnly, text.disabled, radio.disabled, fixed.disabled, submit.disabled, other.disabled, text['data-locked']];
+  apply({ locked: true, done: ['go'] });
+  assert.deepEqual(look(), [true, false, true, true, true, false, true]);
+  apply({ locked: false, done: [] });
+  assert.deepEqual(look(), [false, false, false, true, false, false, false]);
+  apply({ locked: false, done: [] }, false);
+  assert.deepEqual([submit.disabled, other.disabled], [true, true], 'a lock message never enables a read-only card');
 });
 
 test('a message withdrawn from the queue can be sent again under a new request id', async () => {
