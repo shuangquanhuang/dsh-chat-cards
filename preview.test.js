@@ -592,7 +592,7 @@ test('generated client registers the turn tail and projects closed turns only', 
   const ui = mountPlugin({ entries, turn: { turn: 1, status: 'open' } });
   assert.ok(ui.loaded.plugin.inject.includes('remoteAccess'));
   assert.equal(ui.injectedSlot, 'conversation.chat.turnTail');
-  assert.deepEqual({ ...ui.registrations[0].meta }, { name: 'conversation.chat.turnTail', id: 'local-html-preview', locale: 'local-html-preview' });
+  assert.deepEqual({ ...ui.registrations[0].meta }, { name: 'conversation.chat.turnTail', id: 'dsh-interactive-chat-preview', locale: 'dsh-interactive-chat-preview' });
   assert.ok(ui.locales[0].en && ui.locales[0].zh);
   assert.equal(ui.sections().length, 0);
   ui.runtime.updateProps({ turn: { turn: 1, status: 'unknown' } });

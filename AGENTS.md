@@ -1,6 +1,6 @@
 # Repository rules
 
-This is a local DSH web client plugin (`@local/dsh-html-preview`) that renders read-only `show_chat_preview` cards and an optional sandboxed HTML preview in the chat turn tail.
+This is a local DSH web client plugin (`dsh-interactive-chat-preview`) that renders read-only `show_chat_preview` cards and an optional sandboxed HTML preview in the chat turn tail.
 
 ## User requirements to preserve
 

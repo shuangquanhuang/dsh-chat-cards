@@ -1,9 +1,9 @@
 window.__ModuleLoader__.load({
-  id: '@local/dsh-html-preview',
+  id: 'dsh-interactive-chat-preview',
   factory(require) {
     const { createElement: h, useId, useEffect, useMemo, useRef, useState, useSyncExternalStore } = require('react');
     /* Shared preview code */
-    const name = 'local-html-preview';
+    const name = 'dsh-interactive-chat-preview';
     const dictionaries = {
       en: {
         open: 'Open HTML preview', close: 'Close preview', confirm: 'Send this message', cancel: 'Cancel',

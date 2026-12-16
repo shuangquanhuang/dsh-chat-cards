@@ -1,18 +1,56 @@
 {
-  "name": "@local/dsh-html-preview",
+  "name": "dsh-interactive-chat-preview",
   "version": "1.0.0",
-  "private": true,
+  "description": "Interactive cards below DSH replies: built-in trees, charts, comparisons and forms, with the exact message shown before sending.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shuangquanhuang/dsh-interactive-chat-preview.git"
+  },
+  "homepage": "https://github.com/shuangquanhuang/dsh-interactive-chat-preview#readme",
+  "bugs": "https://github.com/shuangquanhuang/dsh-interactive-chat-preview/issues",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "deepseek",
+    "cards",
+    "charts"
+  ],
   "type": "module",
-  "engines": { "dsh": "^0.3.0-rc.2" },
-  "scripts": { "build": "node build.mjs", "test": "node --test" },
-  "exports": { ".": "./index.js", "./client": "./client.js" },
-  "files": ["index.js", "protocol.js", "operations.js", "client.js", "cordis.patch.yml", "README.md"],
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "protocol.js",
+    "operations.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-chat", "@deepseek-ai/dsh-client-ui-session"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-session"
+      ]
     }
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

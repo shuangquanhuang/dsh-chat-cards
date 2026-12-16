@@ -8,6 +8,22 @@
 
 ![五张卡片：组织架构图、杭州三日行程、季度销售对比、预算分配和发布进度](docs/images/gallery.png)
 
+## 安装
+
+需要 DSH 0.3.0-rc.2 或更高版本。桌面版用户运行：
+
+```bash
+dsh plugin --profile desktop add https://github.com/shuangquanhuang/dsh-interactive-chat-preview/releases/latest/download/dsh-interactive-chat-preview.tgz
+```
+
+网页版把 `desktop` 换成你的 profile 名称，通常是 `web`。安装后重启 DSH，然后对模型说“用卡片画一张组织架构图”。
+
+更新时重新运行同一条命令。卸载：
+
+```bash
+dsh plugin --profile desktop remove dsh-interactive-chat-preview
+```
+
 ## 为什么用它
 
 - **不运行模型写的脚本。** 表单、图表和自动高度都由插件自带的代码处理，模型只提供内容、样式和数据。
@@ -80,7 +96,7 @@ models:
 默认没有任何操作。在 DSH 配置的 `cordis.patch.yml` 里为本插件写 `config`，重启后生效：
 
 ```yaml
-- id: local-html-preview
+- id: dsh-interactive-chat-preview
   config:
     theme: ocean            # 可选：rich 卡片的默认主题
     operations:
@@ -108,9 +124,9 @@ models:
 
 操作不经过 iframe：iframe 只知道按钮编号和填写的值，命令由外层页面显示，再通过宿主的 `/chat-card` 命令提交并留下记录。提交同时需要 `session/prompt` 和 `commands/execute` 权限。
 
-## 构建与安装
+## 开发
 
-工作区构建和测试使用 `npm run build` 与 `npm test`。打包后通过 DSH 插件管理安装目录或 tarball。
+修改 `ui.js`、`protocol.js`、`blocks.js` 或 `frame.js` 后，运行 `npm run build` 重新生成 `client.js`，再运行 `npm test`。开发约定见 [AGENTS.md](AGENTS.md)。
 
 ## 示例：执行前清单
 
@@ -127,3 +143,7 @@ models:
   "charts": [{ "id": "latency", "type": "bar", "title": "各区域延迟", "unit": "ms", "labels": ["上海", "北京"], "series": [{ "name": "P99", "values": [88, 120] }] }]
 }
 ```
+
+## 许可证
+
+[MIT](LICENSE)
