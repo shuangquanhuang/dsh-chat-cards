@@ -1575,3 +1575,14 @@ test('a lost card explains itself below the closed turn, and a shown card needs 
   assert.ok(shown.card(choices.title));
   for (const key of ['lost.limit', 'lost.thinking']) assert.ok(ui.locales[0].zh[key] && ui.locales[0].en[key]);
 });
+
+test('ids may use underscores, which models write by habit, and still round-trip through the log', () => {
+  const action = { ...first, id: 'add_trend' };
+  const card = normalizePreview({ version: 1, kind: 'rich', title: 'x', actions: [action],
+    blocks: [{ id: 'traffic_donut', type: 'callout', text: 'x' }] });
+  assert.equal(card.actions[0].id, 'add_trend');
+  assert.equal(collectActivity([sent(10, 2, action)]).get(2)?.actions.get('add_trend')?.phase, 'queued');
+  // A long badge moves to its own line instead of breaking the option's name in the middle of a word.
+  assert.match(frameDocument(card, 'abcdef', true, 'Empty', 'zh'), /\.dsh-body > \.dsh-row \{ flex-wrap: wrap/);
+  for (const id of ['_a', 'A', 'a:b', 'a b', 'a"b', 'a'.repeat(33)]) assert.equal(normalizePreview({ ...choices, actions: [{ ...first, id }, second] }), null);
+});

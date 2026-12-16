@@ -31,7 +31,7 @@ const THEMES = Object.freeze(['ocean', 'forest', 'sunset', 'violet', 'rose', 'gr
 const TONES = ['good', 'warn', 'bad'];
 const STEP_STATES = ['done', 'active', 'todo', 'failed'];
 const CHART_TYPES = ['bar', 'line', 'stacked', 'area', 'hbar', 'donut'];
-const ID_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 // Written by the host's spill policy when it replaces an oversized result text.
 const SPILL_MARK = 'Full formatted result stored at:';
 
@@ -89,7 +89,7 @@ function normalizeChart({ id, type, title, unit, labels, series }) {
   };
 }
 
-const PLACEHOLDER = /\{([a-z][a-z0-9-]*)\}/g;
+const PLACEHOLDER = /\{([a-z][a-z0-9_-]*)\}/g;
 // Line breaks, controls, and invisible or direction-changing characters could make a command read differently than it runs.
 const DECEPTIVE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
 
@@ -741,6 +741,7 @@ const BLOCK_STYLE = `${Object.entries(PALETTES).map(([name, [light, dark]]) => `
       .dsh-body { min-width: 0; flex: 1; } .dsh-body ul { margin: 6px 0 0; padding-inline-start: 18px; }
       .dsh-note { color: var(--dsh-muted); font-size: 13px; } .dsh-number { font-size: 22px; font-weight: 650; }
       .dsh-change { font-size: 12px; } .dsh-row { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; }
+      .dsh-body > .dsh-row { flex-wrap: wrap; gap: 2px 8px; }
       .dsh-badge { padding: 0 7px; border-radius: 999px; font-size: 12px; white-space: nowrap; color: var(--dsh-accent); border: 1px solid currentColor; }
       .dsh-steps .dsh-item { display: flex; gap: 10px; } .dsh-mark { flex: none; width: 20px; height: 20px; border-radius: 50%;
         display: grid; place-items: center; font-size: 11px; border: 2px solid var(--dsh-border); box-sizing: border-box; }
@@ -845,7 +846,9 @@ function chartElement(chart) {
   }
 
   const figure = html('figure', 'dsh-chart');
-  figure.append(html('figcaption', '', unit ? `${chart.title} (${unit})` : chart.title));
+  // Models often end the title with the unit already, sometimes a longer form of it.
+  const titled = !unit || /[（(]([^（）()]*)[）)]\s*$/.exec(chart.title)?.[1].includes(unit);
+  figure.append(html('figcaption', '', titled ? chart.title : `${chart.title} (${unit})`));
   const whole = donut ? series[0].values.reduce((sum, value) => sum + value, 0) : 0;
   const share = index => `${number.format(series[0].values[index])}${unit ? ` ${unit}` : ''} (${Math.round(series[0].values[index] / whole * 1000) / 10}%)`;
   if (series.length > 1 || donut) {

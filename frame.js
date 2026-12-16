@@ -75,7 +75,9 @@ function chartElement(chart) {
   }
 
   const figure = html('figure', 'dsh-chart');
-  figure.append(html('figcaption', '', unit ? `${chart.title} (${unit})` : chart.title));
+  // Models often end the title with the unit already, sometimes a longer form of it.
+  const titled = !unit || /[（(]([^（）()]*)[）)]\s*$/.exec(chart.title)?.[1].includes(unit);
+  figure.append(html('figcaption', '', titled ? chart.title : `${chart.title} (${unit})`));
   const whole = donut ? series[0].values.reduce((sum, value) => sum + value, 0) : 0;
   const share = index => `${number.format(series[0].values[index])}${unit ? ` ${unit}` : ''} (${Math.round(series[0].values[index] / whole * 1000) / 10}%)`;
   if (series.length > 1 || donut) {

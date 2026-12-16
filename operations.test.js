@@ -230,3 +230,10 @@ test('the model is told about decisions once, as data, at its next step', async 
   const rejected = { kind: 'reject' };
   assert.equal(await host.preStep(rejected), rejected);
 });
+
+test('operation parameters may use underscores in ids and placeholders', async () => {
+  const param = { id: 'app_version', label: '版本', type: 'text' };
+  const host = createHost({ operations: [{ id: 'ship_it', label: '发布', params: [param], command: ['./ship', '{app_version}'] }] });
+  const shown = await host.tool.execute({ ...card, fields: [param], actions: [{ ...card.actions[0], operation: 'ship_it' }] });
+  assert.deepEqual(buildCommand(shown.actions[0].operation, 'run', { app_version: 'v1' }), ['./ship', 'v1']);
+});

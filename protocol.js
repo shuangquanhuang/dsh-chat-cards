@@ -27,7 +27,7 @@ const THEMES = Object.freeze(['ocean', 'forest', 'sunset', 'violet', 'rose', 'gr
 const TONES = ['good', 'warn', 'bad'];
 const STEP_STATES = ['done', 'active', 'todo', 'failed'];
 const CHART_TYPES = ['bar', 'line', 'stacked', 'area', 'hbar', 'donut'];
-const ID_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 // Written by the host's spill policy when it replaces an oversized result text.
 const SPILL_MARK = 'Full formatted result stored at:';
 
@@ -85,7 +85,7 @@ function normalizeChart({ id, type, title, unit, labels, series }) {
   };
 }
 
-const PLACEHOLDER = /\{([a-z][a-z0-9-]*)\}/g;
+const PLACEHOLDER = /\{([a-z][a-z0-9_-]*)\}/g;
 // Line breaks, controls, and invisible or direction-changing characters could make a command read differently than it runs.
 const DECEPTIVE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/;
 

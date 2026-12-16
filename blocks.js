@@ -138,6 +138,7 @@ const BLOCK_STYLE = `${Object.entries(PALETTES).map(([name, [light, dark]]) => `
       .dsh-body { min-width: 0; flex: 1; } .dsh-body ul { margin: 6px 0 0; padding-inline-start: 18px; }
       .dsh-note { color: var(--dsh-muted); font-size: 13px; } .dsh-number { font-size: 22px; font-weight: 650; }
       .dsh-change { font-size: 12px; } .dsh-row { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; }
+      .dsh-body > .dsh-row { flex-wrap: wrap; gap: 2px 8px; }
       .dsh-badge { padding: 0 7px; border-radius: 999px; font-size: 12px; white-space: nowrap; color: var(--dsh-accent); border: 1px solid currentColor; }
       .dsh-steps .dsh-item { display: flex; gap: 10px; } .dsh-mark { flex: none; width: 20px; height: 20px; border-radius: 50%;
         display: grid; place-items: center; font-size: 11px; border: 2px solid var(--dsh-border); box-sizing: border-box; }
