@@ -1,4 +1,5 @@
 import { CHANNEL, STATE_LIMIT, TEXT_VALUE_LIMIT } from './protocol.js';
+import { blockElement, BLOCK_STYLE } from './blocks.js';
 
 /** Apply the host theme now and whenever the host posts a new one. Runs inside the frame. */
 function themeBootstrap({ theme, token, channel }) {
@@ -22,9 +23,12 @@ function chartElement(chart) {
   const height = 200;
   const plot = { top: 18, bottom: 24, right: 12 };
   const ns = 'http://www.w3.org/2000/svg';
-  const { labels, series, unit } = chart;
+  const { labels, series, unit, type } = chart;
+  const stacked = type === 'stacked';
+  const donut = type === 'donut';
   const number = new Intl.NumberFormat(zh ? 'zh-CN' : 'en', { maximumFractionDigits: 2 });
-  const all = series.flatMap(item => item.values);
+  const totals = labels.map((_, index) => series.reduce((sum, item) => sum + item.values[index], 0));
+  const all = stacked ? totals : series.flatMap(item => item.values);
   const compact = new Intl.NumberFormat(zh ? 'zh-CN' : 'en', { notation: 'compact', maximumFractionDigits: 2 });
   const axis = all.some(value => Math.abs(value) >= 10000) ? compact : number;
 
@@ -58,8 +62,8 @@ function chartElement(chart) {
   function scale() {
     let low = Math.min(...all);
     let high = Math.max(...all);
-    if (chart.type === 'bar') { low = Math.min(0, low); high = Math.max(0, high); }
-    if (low === high) { low -= chart.type === 'bar' ? 0 : Math.abs(low) / 10 || 1; high += Math.abs(high) / 10 || 1; }
+    if (type !== 'line') { low = Math.min(0, low); high = Math.max(0, high); }
+    if (low === high) { low -= type === 'line' ? Math.abs(low) / 10 || 1 : 0; high += Math.abs(high) / 10 || 1; }
     const raw = (high - low) / 4;
     const power = 10 ** Math.floor(Math.log10(raw));
     const step = power * [1, 2, 2.5, 5, 10].find(factor => raw <= factor * power * 1.000001);
@@ -72,10 +76,12 @@ function chartElement(chart) {
 
   const figure = html('figure', 'dsh-chart');
   figure.append(html('figcaption', '', unit ? `${chart.title} (${unit})` : chart.title));
-  if (series.length > 1) {
+  const whole = donut ? series[0].values.reduce((sum, value) => sum + value, 0) : 0;
+  const share = index => `${number.format(series[0].values[index])}${unit ? ` ${unit}` : ''} (${Math.round(series[0].values[index] / whole * 1000) / 10}%)`;
+  if (series.length > 1 || donut) {
     const legend = html('div', 'dsh-legend');
-    series.forEach((item, index) => {
-      const entry = html('span', '', item.name);
+    (donut ? labels.map((label, index) => `${label} ${share(index)}`) : series.map(item => item.name)).forEach((name, index) => {
+      const entry = html('span', '', name);
       const swatch = html('i');
       swatch.style.background = `var(--dsh-series-${index + 1})`;
       entry.prepend(swatch);
@@ -91,18 +97,91 @@ function chartElement(chart) {
   const { low, high, ticks } = scale();
   const y = value => plot.top + (high - value) / (high - low) * (height - plot.top - plot.bottom);
   let drawnWidth = 0;
+  function frame(width, tall) {
+    const picture = document.createElementNS(ns, 'svg');
+    for (const [name, value] of Object.entries({ width, height: tall, viewBox: `0 0 ${width} ${tall}`, role: 'img', 'aria-label': chart.title })) {
+      picture.setAttribute(name, value);
+    }
+    return picture;
+  }
+  function tip(title, lines, x, top, width) {
+    tooltip.replaceChildren(html('strong', '', title), ...lines.map(line => html('div', '', line)));
+    tooltip.hidden = false;
+    const half = tooltip.offsetWidth / 2;
+    tooltip.style.left = `${Math.max(0, Math.min(width - half * 2, x - half))}px`;
+    tooltip.style.top = `${top}px`;
+  }
+  const valueLines = index => series.map(item => `${item.name}: ${number.format(item.values[index])}${unit ? ` ${unit}` : ''}`);
+
+  /** Ring segments with a two-pixel gap; the legend carries every value. */
+  function drawDonut(width) {
+    const picture = frame(width, height);
+    const centerX = width / 2;
+    const centerY = height / 2;
+    const around = 2 * Math.PI * 70;
+    let start = 0;
+    series[0].values.forEach((value, index) => {
+      const length = value / whole * around;
+      if (length > 0) {
+        const only = length >= around - 0.01;
+        const ring = svg('circle', { cx: centerX, cy: centerY, r: 70, fill: 'none', stroke: `var(--dsh-series-${index + 1})`, 'stroke-width': 28,
+          'stroke-dasharray': only ? 'none' : `${Math.max(1, length - 2)} ${around}`, 'stroke-dashoffset': -start,
+          transform: `rotate(-90 ${centerX} ${centerY})` }, picture);
+        const show = () => tip(labels[index], [share(index)], centerX, 0, width);
+        ring.addEventListener('pointermove', show);
+        ring.addEventListener('pointerdown', show);
+        ring.addEventListener('pointerleave', () => { tooltip.hidden = true; });
+      }
+      start += length;
+    });
+    svg('text', { class: 'dsh-total', x: centerX, y: centerY + 6, 'text-anchor': 'middle' }, picture, shorten(axis.format(whole), 96));
+    stage.replaceChildren(picture, tooltip);
+  }
+
+  /** Horizontal bars suit long labels and rankings. */
+  function drawRows(width) {
+    const bar = 14;
+    const row = bar * series.length + 2 * (series.length - 1) + 12;
+    const tall = row * labels.length;
+    const left = Math.min(width * 0.36, Math.max(...labels.map(textWidth))) + 10;
+    const right = Math.max(...all.map(value => textWidth(axis.format(value)))) + 10;
+    const top = Math.max(...all) || 1;
+    const picture = frame(width, tall);
+    labels.forEach((label, index) => {
+      const y0 = index * row + 6;
+      svg('text', { x: left - 8, y: y0 + (row - 12) / 2 + 4, 'text-anchor': 'end' }, picture, shorten(label, left - 10));
+      series.forEach((item, order) => {
+        const value = item.values[index];
+        const length = Math.max(0, width - left - right) * value / top;
+        const y1 = y0 + order * (bar + 2);
+        const radius = Math.min(4, length);
+        svg('path', { fill: `var(--dsh-series-${order + 1})`,
+          d: `M${left} ${y1}H${left + length - radius}q${radius} 0 ${radius} ${radius}v${bar - 2 * radius}q0 ${radius} ${-radius} ${radius}H${left}Z` }, picture);
+        svg('text', { class: 'dsh-value', x: left + length + 5, y: y1 + bar - 3 }, picture, axis.format(value));
+      });
+    });
+    const show = event => {
+      const index = Math.min(labels.length - 1, Math.max(0, Math.floor((event.clientY - stage.getBoundingClientRect().top) / row)));
+      tip(labels[index], valueLines(index), width, index * row, width);
+    };
+    picture.addEventListener('pointermove', show);
+    picture.addEventListener('pointerdown', show);
+    picture.addEventListener('pointerleave', () => { tooltip.hidden = true; });
+    stage.style.minHeight = '0';
+    stage.replaceChildren(picture, tooltip);
+  }
+
   function draw() {
     const width = Math.floor(stage.clientWidth);
     if (!width || width === drawnWidth) return;
     drawnWidth = width;
     tooltip.hidden = true;
+    if (donut) { drawDonut(width); return; }
+    if (type === 'hbar') { drawRows(width); return; }
     const left = Math.max(...ticks.map(tick => textWidth(axis.format(tick)))) + 10;
     const band = Math.max(1, width - left - plot.right) / labels.length;
     const center = index => left + band * (index + 0.5);
-    const picture = document.createElementNS(ns, 'svg');
-    for (const [name, value] of Object.entries({ width, height, viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': chart.title })) {
-      picture.setAttribute(name, value);
-    }
+    const picture = frame(width, height);
     for (const tick of ticks) {
       svg('line', { x1: left, x2: width - plot.right, y1: y(tick), y2: y(tick), class: tick === 0 ? 'dsh-zero' : 'dsh-grid' }, picture);
       svg('text', { x: left - 6, y: y(tick) + 4, 'text-anchor': 'end' }, picture, axis.format(tick));
@@ -114,7 +193,22 @@ function chartElement(chart) {
       svg('text', { x: center(index), y: height - 6, 'text-anchor': 'middle' }, picture, shorten(label, every * band - 4));
     });
     const marker = svg('rect', { class: 'dsh-band', y: plot.top, height: height - plot.top - plot.bottom, width: band, x: left, visibility: 'hidden' }, picture);
-    if (chart.type === 'bar') {
+    if (stacked) {
+      const bar = Math.max(1, Math.min(32, band * 0.6));
+      labels.forEach((_, index) => {
+        let below = 0;
+        series.forEach((item, order) => {
+          const value = item.values[index];
+          if (!value) return;
+          const bottom = y(below) - (below ? 2 : 0);
+          below += value;
+          svg('rect', { fill: `var(--dsh-series-${order + 1})`, x: center(index) - bar / 2, width: bar,
+            y: Math.min(y(below), bottom - 1), height: Math.max(1, bottom - y(below)) }, picture);
+        });
+        const text = axis.format(totals[index]);
+        if (textWidth(text) <= band - 4) svg('text', { class: 'dsh-value', x: center(index), y: y(below) - 5, 'text-anchor': 'middle' }, picture, text);
+      });
+    } else if (type === 'bar') {
       const bar = Math.max(1, Math.min(24, (band * 0.72 - 2 * (series.length - 1)) / series.length));
       const group = bar * series.length + 2 * (series.length - 1);
       series.forEach((item, order) => item.values.forEach((value, index) => {
@@ -133,6 +227,10 @@ function chartElement(chart) {
     } else {
       series.forEach((item, order) => {
         const color = `var(--dsh-series-${order + 1})`;
+        if (type === 'area') {
+          svg('polygon', { fill: color, opacity: 0.14, points: [`${center(0)},${y(0)}`,
+            ...item.values.map((value, index) => `${center(index)},${y(value)}`), `${center(labels.length - 1)},${y(0)}`].join(' ') }, picture);
+        }
         svg('polyline', { fill: 'none', stroke: color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round',
           points: item.values.map((value, index) => `${center(index)},${y(value)}`).join(' ') }, picture);
         svg('circle', { class: 'dsh-dot', cx: center(labels.length - 1), cy: y(item.values.at(-1)), r: 4, fill: color }, picture);
@@ -142,11 +240,7 @@ function chartElement(chart) {
       const index = Math.min(labels.length - 1, Math.max(0, Math.floor((event.clientX - stage.getBoundingClientRect().left - left) / band)));
       marker.setAttribute('x', left + index * band);
       marker.setAttribute('visibility', 'visible');
-      tooltip.replaceChildren(html('strong', '', labels[index]),
-        ...series.map(item => html('div', '', `${item.name}: ${number.format(item.values[index])}${unit ? ` ${unit}` : ''}`)));
-      tooltip.hidden = false;
-      const half = tooltip.offsetWidth / 2;
-      tooltip.style.left = `${Math.max(0, Math.min(width - half * 2, center(index) - half))}px`;
+      tip(labels[index], valueLines(index), center(index), 0, width);
     }
     picture.addEventListener('pointermove', show);
     picture.addEventListener('pointerdown', show);
@@ -214,18 +308,20 @@ function previewBootstrap({ html, actions, token, channel, writable, emptyLabel 
   }
 }
 
-function richBootstrap({ html, actions, fields, charts, state, limits, token, channel, writable, emptyLabel }, drawChart) {
+function richBootstrap({ html, actions, fields, blocks, charts, palette, state, limits, token, channel, writable, emptyLabel }, drawChart, drawBlock) {
   const tags = new Set(('article aside b blockquote br button caption code dd details div dl dt em '
     + 'figcaption figure h1 h2 h3 h4 hr i input kbd label li ol output p pre s section small span strong '
     + 'style summary table tbody td th thead tr ul').split(' '));
   const labels = new Map(actions.map(action => [action.id, action.label]));
   const source = document.createElement('template');
-  source.innerHTML = html;
+  source.innerHTML = html ?? '';
   const root = document.querySelector('main');
+  if (palette) root.dataset.palette = palette;
   let count = 0;
   const fieldById = new Map(fields.map(field => [field.id, field]));
   const controls = new Map(fields.map(field => [field.id, []]));
   const pendingCharts = new Map(charts.map(chart => [chart.id, chart]));
+  const pendingBlocks = new Map(blocks.map(block => [block.id, block]));
   const unplacedActions = new Set(labels.keys());
 
   function collectValues() {
@@ -278,6 +374,17 @@ function richBootstrap({ html, actions, fields, charts, state, limits, token, ch
     }
     const expected = type === 'number' || type === 'range' ? 'number' : type === 'text' ? 'text' : null;
     return expected !== null && field?.type === expected && controls.get(field.id).length === 0;
+  }
+
+  /** Radio or checkbox of a declared option, placed by a built-in block. */
+  function bindOption(id, value) {
+    const field = fieldById.get(id);
+    const input = document.createElement('input');
+    input.name = id;
+    input.type = field.type === 'choice' ? 'radio' : 'checkbox';
+    input.value = value;
+    bindControl(input, field);
+    return input;
   }
 
   /** Plain control for a declared field the author did not place. */
@@ -343,6 +450,12 @@ function richBootstrap({ html, actions, fields, charts, state, limits, token, ch
         target.append(drawChart(chart));
         continue;
       }
+      const block = pendingBlocks.get(node.getAttribute('data-block'));
+      if (block) {
+        pendingBlocks.delete(block.id);
+        target.append(drawBlock(block, bindOption));
+        continue;
+      }
       const element = document.createElement(node.localName);
       copyAttributes(element, node, ['class', 'id', 'style', 'title', 'lang', 'dir', 'role']);
       for (const attribute of node.attributes) {
@@ -374,6 +487,7 @@ function richBootstrap({ html, actions, fields, charts, state, limits, token, ch
   }
 
   copy(source.content.childNodes, root, 0);
+  for (const block of pendingBlocks.values()) root.append(drawBlock(block, bindOption));
   for (const chart of pendingCharts.values()) root.append(drawChart(chart));
   if (fields.length) {
     root.append(...fields.filter(field => controls.get(field.id).length === 0).map(defaultField));
@@ -451,11 +565,13 @@ const THEME_STYLE = `:root { color-scheme: light dark; font: 14px system-ui, san
         --dsh-success: light-dark(#008a17, #0aac23); --dsh-warning: light-dark(#f2a600, #d28e05); --dsh-danger: light-dark(#ec4647, #eb6263); }`;
 const RICH_STYLE = `
       :root { --dsh-series-1: light-dark(#257de0, #338ced); --dsh-series-2: light-dark(#f47230, #e76624);
-        --dsh-series-3: light-dark(#00b894, #00a888); --dsh-series-4: light-dark(#f2a600, #d28e05); }
+        --dsh-series-3: light-dark(#00b894, #00a888); --dsh-series-4: light-dark(#f2a600, #d28e05);
+        --dsh-series-5: light-dark(#8b5cf6, #9b7bf0); --dsh-series-6: light-dark(#d6457f, #d9568c); }
       .dsh-chart { margin: 12px 0; } .dsh-chart figcaption { font-weight: 600; margin-bottom: 4px; }
       .dsh-chart-stage { position: relative; min-height: 200px; } .dsh-chart svg { display: block; }
       .dsh-chart text { font: 11px system-ui, sans-serif; fill: var(--dsh-muted); }
       .dsh-chart .dsh-value { fill: var(--dsh-fg); }
+      .dsh-chart .dsh-total { font-size: 18px; font-weight: 650; fill: var(--dsh-fg); }
       .dsh-grid, .dsh-zero { stroke: var(--dsh-border); } .dsh-zero { stroke: var(--dsh-muted); }
       .dsh-band { fill: var(--dsh-fg); opacity: .06; } .dsh-dot { stroke: var(--dsh-bg); stroke-width: 2; }
       .dsh-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--dsh-muted); }
@@ -474,7 +590,7 @@ function framePayload(preview, token, writable, emptyLabel, { theme = null, stat
   return JSON.stringify({
     html: preview.html,
     actions: preview.actions.map(({ id, label }) => ({ id, label })),
-    fields: preview.fields ?? [], charts: preview.charts ?? [],
+    fields: preview.fields ?? [], blocks: preview.blocks ?? [], charts: preview.charts ?? [], palette: preview.theme ?? null,
     limits: { text: TEXT_VALUE_LIMIT, state: STATE_LIMIT },
     channel: CHANNEL, token, writable, emptyLabel, theme, state,
   }).replaceAll('<', '\\u003c');
@@ -488,14 +604,14 @@ function richDocument(preview, token, writable, emptyLabel, language = 'en', vie
     <meta http-equiv="Content-Security-Policy" content="${csp}">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
-      ${THEME_STYLE}${RICH_STYLE}
+      ${THEME_STYLE}${RICH_STYLE}${BLOCK_STYLE}
       html, body { margin: 0; }
       body { background: var(--dsh-bg); color: var(--dsh-fg); overflow-wrap: anywhere; }
       main { display: flow-root; }
     </style></head><body><main></main><script nonce="${token}">
       const payload = ${payload};
       (${themeBootstrap.toString()})(payload);
-      (${richBootstrap.toString()})(payload, ${chartElement.toString()});
+      (${richBootstrap.toString()})(payload, ${chartElement.toString()}, ${blockElement.toString()});
     </script></body></html>`;
 }
 

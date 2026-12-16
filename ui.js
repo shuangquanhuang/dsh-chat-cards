@@ -9,11 +9,29 @@ window.__ModuleLoader__.load({
         open: 'Open HTML preview', close: 'Close preview', confirm: 'Send this message', cancel: 'Cancel',
         readOnly: 'This session is read-only.', sending: 'Sending…', queued: 'Queued',
         failed: 'Couldn’t send. Try again.', empty: 'The preview contains no supported content.', unset: '(not set)',
+        processing: 'Sent, waiting for the reply', done: 'Sent, the reply is in the conversation',
+        errored: 'Sent, but the reply failed', stopped: 'Sent, but the reply was cut short',
+        dismiss: 'Not needed', restore: 'Restore', dismissed: 'Marked as not needed.',
+        superseded: 'Replaced by a newer version of this card.', commandFailed: 'Couldn’t record this. Try again.',
+        runOperation: 'Run this command', cancelOperation: 'Stop', undoOperation: 'Undo', checkOperation: 'Check status',
+        writing: 'Preparing an interactive card…', ready: 'Card ready below the reply', rejected: 'The card was rejected',
+        missingValues: 'Fill in every parameter first. Text can’t start with “-”.', runs: 'Runs on this computer:',
+        'op.running': 'Running…', 'op.succeeded': 'Finished', 'op.failed': 'Failed', 'op.undone': 'Undone', 'op.idle': 'Didn’t run',
+        'op.unconfirmed': 'Result unconfirmed. Check the real state before running it again.',
       },
       zh: {
         open: '打开 HTML 预览', close: '关闭预览', confirm: '发送这条消息', cancel: '取消',
         readOnly: '当前会话为只读。', sending: '正在发送…', queued: '已加入发送队列',
         failed: '发送失败，请重试。', empty: '预览中没有可显示的内容。', unset: '（未填写）',
+        processing: '已发送，正在等待回复', done: '已发送，回复见对话',
+        errored: '已发送，但回复出错', stopped: '已发送，但回复没有完成',
+        dismiss: '暂不需要', restore: '恢复', dismissed: '已标记为暂不需要。',
+        superseded: '这张卡片已有更新的版本。', commandFailed: '没能记录，请重试。',
+        runOperation: '运行这条命令', cancelOperation: '停止', undoOperation: '撤销', checkOperation: '检查状态',
+        writing: '正在准备交互卡片…', ready: '卡片已就绪，显示在回复下方', rejected: '卡片未通过校验',
+        missingValues: '请先填好所有参数，文本不能以“-”开头。', runs: '将在这台电脑上运行：',
+        'op.running': '正在运行…', 'op.succeeded': '已完成', 'op.failed': '运行失败', 'op.undone': '已撤销', 'op.idle': '没有运行',
+        'op.unconfirmed': '结果未确认。再次运行前请先检查实际状态。',
       },
     };
     const buttonStyle = {
@@ -21,19 +39,24 @@ window.__ModuleLoader__.load({
       background: 'var(--dsw-alias-bg-module-platform)', borderRadius: 8,
       minHeight: 32, padding: '4px 10px', maxWidth: '100%', overflowWrap: 'anywhere',
     };
+    const quietButtonStyle = { ...buttonStyle, border: 0, background: 'none', color: 'var(--dsw-alias-label-secondary)', fontSize: '0.875em' };
+    const codeStyle = {
+      margin: '8px 0', padding: 8, borderRadius: 8, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
+      unicodeBidi: 'plaintext', fontFamily: 'ui-monospace, monospace', fontSize: '0.875em', background: 'var(--dsw-alias-bg-module-platform)',
+    };
     const rowStyle = { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 };
     const subscribeNone = () => () => {};
     const windowCache = new WeakMap();
 
-    function cardsInTurn(snapshot, turn) {
-      if (!snapshot) return EMPTY;
-      let cards = windowCache.get(snapshot);
-      if (!cards) {
-        cards = collectPreviews(snapshot.entries);
-        windowCache.set(snapshot, cards);
+    function readWindow(snapshot) {
+      let view = windowCache.get(snapshot);
+      if (!view) {
+        view = { cards: collectPreviews(snapshot.entries), activity: collectActivity(snapshot.entries) };
+        windowCache.set(snapshot, view);
       }
-      return cards.get(turn) ?? EMPTY;
+      return view;
     }
+    const EMPTY_WINDOW = { cards: new Map(), activity: new Map() };
 
     const STATE_KEY = 'dsh-chat-preview:state:v1';
     const STATE_CARDS = 50;
@@ -125,6 +148,43 @@ window.__ModuleLoader__.load({
       });
     }
 
+    /** Readable text of unfinished HTML. It is only ever shown as text. */
+    function plainText(html) {
+      return html.replace(/<style\b[\s\S]*?(?:<\/style\s*>|$)/gi, ' ').replace(/<[^>]*(?:>|$)/g, ' ')
+        .replace(/&(nbsp|lt|gt|quot|amp);/g, (_, entity) => ({ nbsp: ' ', lt: '<', gt: '>', quot: '"', amp: '&' })[entity])
+        .replace(/\s+/g, ' ').trim().slice(0, 600);
+    }
+
+    /** Progress of the tool call itself. Plain text without controls: the card becomes usable after the reply. */
+    function CallProgress({ phase, block, t }) {
+      const { args } = block;
+      const word = value => (typeof value === 'string' && value.trim() ? value.slice(0, 200) : null);
+      const list = key => {
+        const value = args.value(key);
+        return Array.isArray(value) ? value.filter(item => item && typeof item === 'object').slice(0, 12) : [];
+      };
+      const title = word(args.text('title'));
+      const muted = { color: 'var(--dsw-alias-label-secondary)', fontSize: '0.875em' };
+      const failed = phase === 'result' && block.isError === true;
+      const state = h('div', { role: 'status', style: muted }, t(failed ? 'rejected' : phase === 'result' ? 'ready' : 'writing'));
+      const head = title && h('div', { style: { fontWeight: 600 } }, title);
+      const style = { marginBlock: 4, overflowWrap: 'anywhere' };
+      if (phase === 'result') {
+        const reason = failed && Array.isArray(block.content) ? word(block.content.find(part => part?.type === 'text')?.text) : null;
+        return h('div', { style }, head, state, reason && h('div', { style: muted }, reason));
+      }
+      const html = args.text('html');
+      const sections = [...list('blocks'), ...list('charts'), ...list('fields')].map(item => {
+        const parts = [...(Array.isArray(item.items) ? item.items : []).map(entry => word(entry?.label)),
+          ...(Array.isArray(item.columns) ? item.columns : []).map(word), word(item.text)].filter(Boolean);
+        return [word(item.title) ?? word(item.label), parts.join(' · ')].filter(Boolean).join(': ');
+      }).filter(Boolean);
+      const actions = list('actions').map(action => word(action.label)).filter(Boolean);
+      return h('div', { style }, head, html && h('div', null, plainText(html)),
+        ...sections.map((text, index) => h('div', { key: index }, text)),
+        actions.length > 0 && h('div', { style: muted }, actions.join(' / ')), state);
+    }
+
     return {
       inject: ['slots', 'sessions', 'locale', 'remoteAccess'],
       apply(ctx) {
@@ -145,10 +205,10 @@ window.__ModuleLoader__.load({
         function createActionStore(binding) {
           let states = new Map();
           const listeners = new Set();
-          function set(actionId, next) {
-            if (states.get(actionId) === next) return;
+          function set(requestId, next) {
+            if (states.get(requestId) === next) return;
             states = new Map(states);
-            states.set(actionId, next);
+            states.set(requestId, next);
             for (const listener of [...listeners]) listener();
           }
           return {
@@ -157,20 +217,20 @@ window.__ModuleLoader__.load({
               return () => { listeners.delete(listener); };
             },
             getSnapshot() { return states; },
-            submit(action) {
-              const current = states.get(action.id);
+            submit(requestId, action) {
+              const current = states.get(requestId);
               if (current === 'sending' || current === 'queued') return;
-              set(action.id, 'sending');
+              set(requestId, 'sending');
               let pending;
               try {
-                pending = binding.session.prompt([{ type: 'text', text: action.message }], 'queue');
+                pending = binding.session.prompt([{ type: 'text', text: action.message }], 'queue', undefined, requestId);
               } catch {
-                set(action.id, 'failed');
+                set(requestId, 'failed');
                 return;
               }
               Promise.resolve(pending).then(result => {
-                set(action.id, result && result.ok === true ? 'queued' : 'failed');
-              }, () => { set(action.id, 'failed'); });
+                set(requestId, result && result.ok === true ? 'queued' : 'failed');
+              }, () => { set(requestId, 'failed'); });
             },
           };
         }
@@ -189,7 +249,7 @@ window.__ModuleLoader__.load({
           return store;
         }
 
-        function PreviewCard({ preview, binding, writable, access, cardSeq, t }) {
+        function PreviewCard({ preview, binding, writable: permitted, commandable, access, commandAccess, cardSeq, superseded, activity, t }) {
           const heading = useId();
           const frameRegion = useId();
           const messageId = useId();
@@ -204,6 +264,22 @@ window.__ModuleLoader__.load({
           const [frameHeight, setFrameHeight] = useState(360);
           const [pending, setPending] = useState(null);
           const [lastActionId, setLastActionId] = useState(null);
+          const [recording, setRecording] = useState(null);
+          const [launching, setLaunching] = useState(null);
+          const [notice, setNotice] = useState(null);
+          const dismissed = activity?.dismissed === true;
+          const usable = !superseded && !dismissed;
+          const writable = permitted && usable;
+          /** The log outlives this page, so it wins over what this page remembers. */
+          function sendState(actionId, sent = activity?.actions.get(actionId)) {
+            const attempt = sent ? sent.attempt + (sent.phase === 'withdrawn' ? 1 : 0) : 0;
+            const requestId = requestIdFor(cardSeq, actionId, attempt);
+            const phase = sent && sent.phase !== 'withdrawn' ? sent.phase : store.getSnapshot().get(requestId);
+            return { requestId, phase, blocked: phase !== undefined && phase !== 'failed' };
+          }
+          function liveSendState(actionId) {
+            return sendState(actionId, readWindow(binding.eventSource.getSnapshot()).activity.get(cardSeq)?.actions.get(actionId));
+          }
           function updatePending(next) {
             pendingRef.current = next;
             setPending(next);
@@ -215,41 +291,82 @@ window.__ModuleLoader__.load({
           useEffect(() => {
             alive.current = true;
             function invalidate() {
-              if (access.getSnapshot() !== true && pendingRef.current !== null) {
+              if (pendingRef.current !== null && (access.getSnapshot() !== true
+                || (pendingRef.current.verb && commandAccess.getSnapshot() !== true))) {
                 pendingRef.current = null;
                 setPending(null);
               }
             }
             invalidate();
-            const unsubscribe = access.subscribe(invalidate);
+            const unsubscribe = [access, commandAccess].map(source => source.subscribe(invalidate));
             return () => {
               alive.current = false;
-              unsubscribe();
+              for (const stop of unsubscribe) stop();
             };
-          }, [access]);
+          }, [access, commandAccess]);
           useEffect(() => {
             const current = pendingRef.current;
-            if (current && states.get(current.id) === 'queued') updatePending(null);
-          }, [states]);
+            if (current && (!usable || (sendState(current.id).blocked && sendState(current.id).phase !== 'sending'))) updatePending(null);
+          }, [states, activity, usable]);
 
           function allowed() {
-            return access.getSnapshot() === true && ctx.sessions.binding(binding.sessionId) === binding;
+            return usable && access.getSnapshot() === true && ctx.sessions.binding(binding.sessionId) === binding;
+          }
+          /** Write through the plugin's logged host command. The log, not this page, then shows the result. */
+          function record(verb, input, settle) {
+            if (!alive.current || superseded || access.getSnapshot() !== true || commandAccess.getSnapshot() !== true
+              || ctx.sessions.binding(binding.sessionId) !== binding) return false;
+            const finish = ok => { if (alive.current) settle(ok); };
+            Promise.resolve().then(() => binding.session.command(`/${COMMAND} ${verb} ${JSON.stringify({ card: cardSeq, ...input })}`))
+              .then(result => finish(result?.ok === true && result.value?.matched === true), () => finish(false));
+            return true;
+          }
+          function decide(verb) {
+            if (recording !== 'busy' && record(verb, {}, ok => setRecording(ok ? null : 'failed'))) setRecording('busy');
+          }
+          /** Ask for confirmation of the exact command. The host derives it again and refuses any difference. */
+          function selectOperation(action, verb, trigger) {
+            if (!alive.current || !allowed() || commandAccess.getSnapshot() !== true || launching !== null) return;
+            const { operation } = preview.actions.find(candidate => candidate.id === action.id);
+            const state = readWindow(binding.eventSource.getSnapshot()).activity.get(cardSeq)?.operations.get(action.id);
+            if (state?.busy || !OPERATION_PHASES[verb].includes(state?.phase ?? 'idle')) return;
+            const open = operation.params.filter(param => !Object.hasOwn(operation.values, param.id));
+            const values = verb === 'run' ? Object.fromEntries(open.map(param => [param.id, action.values?.[param.id]])) : state.values;
+            const argv = buildCommand(operation, verb, values);
+            setNotice(argv ? null : 'missingValues');
+            if (!argv) { updatePending(null); return; }
+            returnFocus.current = trigger ?? openControl.current;
+            updatePending({ id: action.id, verb, argv, values, label: operation.label, message: verb === 'run' ? action.message : t(`${verb}Operation`) });
+          }
+          function launch(operation) {
+            if (pendingRef.current !== operation || !allowed()) return;
+            const { id, verb, argv, values } = operation;
+            if (!record(verb, { action: id, values, argv }, ok => {
+              setLaunching(null);
+              setNotice(ok ? null : 'commandFailed');
+            })) return;
+            setLaunching(id);
+            updatePending(null);
           }
           function attemptSend(action, fromConfirmation = false) {
             if (!alive.current || !allowed()) return;
             if (fromConfirmation && pendingRef.current !== action) return;
-            const state = store.getSnapshot().get(action.id);
-            if (state === 'sending' || state === 'queued') return;
+            const { requestId, blocked } = liveSendState(action.id);
+            if (blocked) return;
             setLastActionId(action.id);
-            store.submit(action);
+            store.submit(requestId, action);
           }
 
-          const lastState = lastActionId === null ? undefined : states.get(lastActionId);
-          const lastAction = lastActionId === null ? undefined : preview.actions.find(action => action.id === lastActionId);
-          const status = !writable && preview.actions.length ? t('readOnly')
-            : lastState === 'queued' ? `${t('queued')} · ${lastAction?.label ?? ''}`
-            : lastState === 'sending' ? t('sending')
-            : lastState === 'failed' ? t('failed') : '';
+          const newest = preview.actions.filter(action => activity?.actions.has(action.id))
+            .sort((a, b) => activity.actions.get(b.id).seq - activity.actions.get(a.id).seq)[0];
+          const shownAction = preview.actions.find(action => action.id === lastActionId) ?? newest;
+          const shownState = shownAction && sendState(shownAction.id).phase;
+          const status = notice ? t(notice) : superseded ? t('superseded') : dismissed ? t('dismissed')
+            : recording === 'failed' ? t('commandFailed')
+            : !permitted && preview.actions.length ? t('readOnly')
+            : shownState === 'sending' || shownState === 'failed' ? t(shownState)
+            : shownState ? `${t(shownState)} · ${shownAction.label}` : '';
+          const untouched = launching === null && !activity?.operations.size && !preview.actions.some(action => sendState(action.id).blocked);
           const isHtml = preview.kind === 'html';
           const isRich = preview.kind === 'rich';
           function toggle() {
@@ -257,9 +374,9 @@ window.__ModuleLoader__.load({
             setOpen(!open);
           }
           function selectAction(action, trigger) {
+            if (action.operation) { selectOperation(action, 'run', trigger); return; }
             if (!alive.current || !allowed()) return;
-            const state = store.getSnapshot().get(action.id);
-            if (state === 'sending' || state === 'queued') return;
+            if (liveSendState(action.id).blocked) return;
             returnFocus.current = trigger ?? openControl.current;
             setLastActionId(null);
             updatePending({ ...action, message: composeMessage(action, preview.fields, t('unset')) });
@@ -270,30 +387,55 @@ window.__ModuleLoader__.load({
             style: { marginBlock: 8, padding: 12, borderRadius: 10, overflowWrap: 'anywhere',
               border: '1px solid var(--dsw-alias-border-l2)', color: 'var(--dsw-alias-label-primary)' },
           }, h('div', { id: heading, style: { fontWeight: 600 } }, preview.title),
-          !isRich && h('div', { style: rowStyle }, isHtml
+          !isRich && !dismissed && (isHtml || usable) && h('div', { style: rowStyle }, isHtml
             ? button(t(open ? 'close' : 'open'), toggle, false, { ref: openControl, 'aria-expanded': open, 'aria-controls': frameRegion })
             : preview.actions.map(action => {
-              const state = states.get(action.id);
-              const disabled = !writable || state === 'sending' || state === 'queued';
+              const operation = activity?.operations.get(action.id);
+              const disabled = !writable || (action.operation
+                ? !commandable || launching !== null || Boolean(operation?.busy) || !OPERATION_PHASES.run.includes(operation?.phase ?? 'idle')
+                : sendState(action.id).blocked);
               return button(action.label, event => {
-                if (action.label === action.message) attemptSend(action);
+                if (action.label === action.message && !action.operation) attemptSend(action);
                 else selectAction(action, event.currentTarget);
               }, disabled, { key: action.id, 'aria-disabled': disabled });
             })),
-          (isHtml || isRich) && h('div', { id: frameRegion, hidden: isHtml && !open }, (isRich || open) && h(HtmlFrame, { preview, writable, t,
+          (isHtml || isRich) && !dismissed && h('div', { id: frameRegion, hidden: isHtml && !open }, (isRich || open) && h(HtmlFrame, { preview, writable, t,
             access, height: frameHeight, stateKey: JSON.stringify([binding.sessionId, cardSeq]), onResize: isRich ? setFrameHeight : undefined,
             language: t('open') === dictionaries.zh.open ? 'zh' : 'en',
             onAction: selectAction })),
-          pending && writable && h('div', null,
+          preview.actions.filter(action => action.operation && (launching === action.id || activity?.operations.has(action.id))).map(action => {
+            const { operation } = action;
+            const state = activity?.operations.get(action.id);
+            const busy = launching === action.id || Boolean(state?.busy);
+            const offers = verb => !busy && usable && permitted && commandable && operation[verb] && OPERATION_PHASES[verb].includes(state.phase);
+            return h('div', { key: `operation:${action.id}`, style: { marginTop: 8 } },
+              h('div', null, `${operation.label} · ${t(busy ? 'op.running' : `op.${state.phase}`)}`),
+              !busy && state.text && h('pre', { style: codeStyle }, state.text),
+              h('div', { style: rowStyle },
+                busy && permitted && commandable && button(t('cancelOperation'),
+                  () => { record('cancel', { action: action.id }, ok => { if (!ok) setNotice('commandFailed'); }); }),
+                ...['check', 'undo'].map(verb => offers(verb)
+                  && button(t(`${verb}Operation`), event => selectOperation(action, verb, event.currentTarget), false, { key: verb }))));
+          }),
+          pending?.verb && writable && commandable && h('div', null,
+            h('p', { style: { marginBlock: 8, whiteSpace: 'pre-wrap', unicodeBidi: 'plaintext' } }, `${pending.label}: ${pending.message}`),
+            h('div', { id: messageId }, t('runs'), h('pre', { style: codeStyle }, displayCommand(pending.argv))),
+            h('div', { style: rowStyle },
+              button(t('runOperation'), () => launch(pending), false, { ref: confirmation, 'aria-describedby': messageId }),
+              button(t('cancel'), () => updatePending(null)))),
+          pending && !pending.verb && writable && h('div', null,
             h('p', { id: messageId, style: { marginBlock: 8, whiteSpace: 'pre-wrap', unicodeBidi: 'plaintext' } }, pending.message),
             h('div', { style: rowStyle },
               button(t('confirm'), () => attemptSend(pending, true),
-                states.get(pending.id) === 'sending' || states.get(pending.id) === 'queued', {
-                ref: confirmation, 'aria-describedby': messageId,
-                'aria-disabled': states.get(pending.id) === 'sending' || states.get(pending.id) === 'queued',
+                sendState(pending.id).blocked, {
+                ref: confirmation, 'aria-describedby': messageId, 'aria-disabled': sendState(pending.id).blocked,
               }),
-              button(t('cancel'), () => updatePending(null), states.get(pending.id) === 'sending'))),
-          h('div', { role: 'status', style: { marginTop: status || !writable ? 8 : 0,
+              button(t('cancel'), () => updatePending(null), sendState(pending.id).phase === 'sending'))),
+          permitted && commandable && preview.actions.length > 0 && !superseded && (dismissed || (untouched && !pending))
+            && h('div', { style: { ...rowStyle, justifyContent: 'flex-end' } },
+              button(t(dismissed ? 'restore' : 'dismiss'), () => decide(dismissed ? 'restore' : 'dismiss'), recording === 'busy',
+                { style: quietButtonStyle })),
+          h('div', { role: 'status', style: { marginTop: status ? 8 : 0,
             fontSize: '0.875em', color: 'var(--dsw-alias-label-secondary)' } },
           status));
         }
@@ -304,27 +446,36 @@ window.__ModuleLoader__.load({
             listener => access.subscribe(listener),
             () => access.getSnapshot() === true,
           );
+          const commandAccess = ctx.remoteAccess.source('session', sessionId, 'commands/execute');
+          const commandable = useSyncExternalStore(
+            listener => commandAccess.subscribe(listener),
+            () => commandAccess.getSnapshot() === true,
+          );
           const binding = useSyncExternalStore(
             listener => ctx.sessions.list.subscribe(listener),
             () => ctx.sessions.binding(sessionId),
           );
           const source = binding?.eventSource;
           const closed = turn.status === 'closed';
-          const cards = useSyncExternalStore(closed && source
+          const { cards, activity } = useSyncExternalStore(closed && source
             ? listener => source.subscribe(listener)
             : subscribeNone,
-            () => closed && source ? cardsInTurn(source.getSnapshot(), turn.turn) : EMPTY);
+            () => closed && source ? readWindow(source.getSnapshot()) : EMPTY_WINDOW);
           // Tail seq can be the final assistant message. The turn identity is the grouping key.
           if (!binding || !Number.isInteger(seq) || !closed) return null;
           const identity = bindingKey(binding);
-          return cards.map(({ seq: cardSeq, preview }) => h(PreviewCard, {
+          return (cards.get(turn.turn) ?? EMPTY).map(({ seq: cardSeq, preview, superseded = false }) => h(PreviewCard, {
             key: `${sessionId}:${identity}:${cardSeq}`, preview, binding, writable, access, cardSeq, t,
+            superseded, commandAccess, commandable, activity: activity.get(cardSeq),
           }));
         }
 
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
           name: 'conversation.chat.turnTail', id: name, locale: name,
         }, TurnPreviews));
+        ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
+          name: 'tool.call.toolview', key: TOOL_NAME, locale: name,
+        }, CallProgress));
       },
     };
   },

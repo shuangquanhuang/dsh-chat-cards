@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { apply } from './index.js';
 import {
   CHANNEL, TOOL_NAME, normalizePreview, collectPreviews, readFrameAction, readFrameHeight, readFrameState, composeMessage,
+  collectActivity, requestIdFor, displayCommand,
 } from './protocol.js';
 import { frameDocument } from './frame.js';
 
@@ -322,7 +323,9 @@ function createRenderRuntime() {
 
 function createHost({ sessionId = 'session-1' } = {}) {
   let promptImpl = async () => ({ ok: true, value: { accepted: true } });
+  let commandImpl = async () => ({ ok: true, value: { matched: true } });
   const promptCalls = [];
+  const commandCalls = [];
   const listListeners = new Set();
   const accessSources = new Map();
   const requestedAccess = [];
@@ -360,9 +363,13 @@ function createHost({ sessionId = 'session-1' } = {}) {
       eventSource,
       ctx: {},
       session: {
-        prompt(content, mode) {
-          promptCalls.push({ binding, content, mode });
+        prompt(content, mode, signal, requestId) {
+          promptCalls.push({ binding, content, mode, requestId });
           return promptImpl(content, mode, binding);
+        },
+        command(line) {
+          commandCalls.push(line);
+          return commandImpl(line, binding);
         },
       },
     };
@@ -411,6 +418,9 @@ function createHost({ sessionId = 'session-1' } = {}) {
   }
   return {
     promptCalls,
+    commandCalls,
+    commandAccess: remoteAccess.source('session', sessionId, 'commands/execute'),
+    setCommand(fn) { commandImpl = fn; },
     sessions,
     remoteAccess,
     requestedAccess,
@@ -481,7 +491,7 @@ function mountPlugin({ sessionId = 'session-1', turn = { turn: 1, status: 'close
     effect(fn) { return fn(); },
     locale: { register(name, dictionaries) { locales.push(dictionaries); return () => {}; } },
     slots: {
-      inject(name, cb) { injectedSlot = name; return cb(); },
+      inject(name, cb) { injectedSlot ??= name; return cb(); },
       register(meta, component) { registrations.push({ meta, component }); return () => {}; },
     },
     sessions: host.sessions,
@@ -1214,4 +1224,264 @@ test('rich frames receive fields, charts and the host theme without message bodi
   assert.ok(document.includes('"scheme":"dark"'));
   assert.equal(document.match(/<\/script>/g)?.length, 1);
   assert.ok(!document.includes(first.message));
+});
+
+const option = (label, extra = {}) => ({ label, ...extra });
+const blockCard = { version: 1, kind: 'rich', title: '内置模块', actions: [first], theme: 'ocean',
+  fields: [{ id: 'plan', label: '方案', type: 'choice', options: [{ value: 'a', label: '甲' }, { value: 'b', label: '乙' }] }],
+  blocks: [
+    { id: 'kpi', type: 'stats', title: '概况', items: [option('耗时', { value: '3 天', note: '比上次快', tone: 'good' })] },
+    { id: 'pick', type: 'options', field: 'plan', items: [option('甲', { value: 'a', badge: '推荐', points: ['稳'] }), option('乙', { value: 'b' })] },
+    { id: 'plan-steps', type: 'steps', items: [option('准备', { state: 'done' }), option('执行')] },
+    { id: 'bars', type: 'progress', items: [option('测试', { percent: 60 })] },
+    { id: 'about', type: 'facts', items: [option('区域', { value: '上海' })] },
+    { id: 'grid', type: 'table', columns: ['名称', '数量'], rows: [['甲', '1']] },
+    { id: 'tip', type: 'callout', text: '先备份', tone: 'warn' },
+  ] };
+
+test('built-in blocks and themes replace html, and only declared shapes pass', () => {
+  const card = normalizePreview(blockCard);
+  assert.equal(card.theme, 'ocean');
+  assert.equal(card.html, undefined);
+  assert.deepEqual(card.blocks.map(block => block.type), ['stats', 'options', 'steps', 'progress', 'facts', 'table', 'callout']);
+  assert.equal(card.blocks[2].items[1].state, 'todo');
+  assert.deepEqual(normalizePreview(card), card);
+  const withBlock = block => normalizePreview({ ...blockCard, blocks: [{ id: 'x', ...block }] });
+  assert.equal(withBlock({ type: 'stats', items: [option('耗时')] }), null, 'a stat needs a value');
+  assert.equal(withBlock({ type: 'progress', items: [option('a', { percent: 101 })] }), null);
+  assert.equal(withBlock({ type: 'steps', items: [option('a', { state: 'maybe' })] }), null);
+  assert.equal(withBlock({ type: 'table', columns: ['a', 'b'], rows: [['1']] }), null);
+  assert.equal(withBlock({ type: 'options', field: 'missing', items: [option('甲', { value: 'a' })] }), null);
+  assert.equal(withBlock({ type: 'options', field: 'plan', items: [option('甲', { value: 'a' })] }), null, 'every choice must be reachable');
+  assert.equal(withBlock({ type: 'html', text: 'x' }), null);
+  assert.equal(withBlock({ type: 'callout', text: 'x', onclick: 'steal()' }).blocks[0].onclick, undefined);
+  assert.equal(normalizePreview({ ...blockCard, theme: 'url(https://example.org)' }), null);
+  assert.equal(normalizePreview({ ...choices, blocks: blockCard.blocks.slice(0, 1) }), null);
+  assert.equal(normalizePreview({ version: 1, kind: 'rich', title: '空', actions: [] }), null, 'a rich card needs some content');
+});
+
+test('block text reaches the frame only as escaped data', () => {
+  const document = frameDocument(normalizePreview({ ...blockCard,
+    blocks: [{ id: 'tip', type: 'callout', text: '</script><img src=x onerror=alert(1)>' }] }), 'abcdef', true, 'Empty', 'zh');
+  assert.equal(document.match(/<\/script>/g)?.length, 1);
+  assert.ok(document.includes('"theme":null') && document.includes('"palette":"ocean"'));
+  assert.ok(document.includes('\\u003cimg src=x'));
+});
+
+test('new chart types accept only data they can draw honestly', () => {
+  const chart = (type, values, series = 1) => normalizePreview({ version: 1, kind: 'rich', title: '图', actions: [],
+    charts: [{ id: 'c', type, title: '图', labels: values.map((_, index) => `L${index}`),
+      series: Array.from({ length: series }, (_, index) => ({ name: `S${index}`, values })) }] });
+  for (const type of ['bar', 'line']) assert.ok(chart(type, [-1, 2], 2));
+  for (const type of ['stacked', 'area', 'hbar']) {
+    assert.ok(chart(type, [0, 2], 2));
+    assert.equal(chart(type, [-1, 2]), null);
+  }
+  assert.ok(chart('donut', [1, 2, 3]));
+  assert.equal(chart('donut', [1, 2], 2), null);
+  assert.equal(chart('donut', [0, 0]), null);
+  assert.equal(chart('donut', [1, 1, 1, 1, 1, 1, 1]), null);
+  assert.equal(chart('radar', [1, 2]), null);
+});
+
+test('a configured theme is only a default', async () => {
+  const tool = config => { let found; apply({ tools: { register: item => { found = item; } } }, config); return found; };
+  const { theme, ...plain } = blockCard;
+  assert.equal((await tool({ theme: 'forest' }).execute(plain)).theme, 'forest');
+  assert.equal((await tool({ theme: 'forest' }).execute(blockCard)).theme, 'ocean');
+  assert.equal((await tool({ theme: 'nope' }).execute(plain)).theme, undefined);
+  assert.equal((await tool({ theme: 'forest' }).execute(choices)).theme, undefined);
+});
+
+const sent = (seq, cardSeq, action = first, attempt = 0) => makeEvent(seq, 'agent/inbox/spliced', { target: 'next-turn', start: 0,
+  inserted: [{ id: `m${seq}`, role: 'user', content: textParts(action.message), source: { kind: 'user', rpcId: requestIdFor(cardSeq, action.id, attempt) } }] });
+const claimed = seq => makeEvent(seq, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] });
+const delivered = (seq, cardSeq, action = first) => makeEvent(seq, 'user/message', { id: `m${seq}`, role: 'user',
+  content: textParts(action.message), source: { kind: 'user', rpcId: requestIdFor(cardSeq, action.id, 0) } }, 'append');
+const command = (seq, args, outcome, id = `c${seq}`) => [
+  makeEvent(seq, 'command/run', { commandId: id, name: 'chat-card', args: ` ${args}`, source: { kind: 'user' } }),
+  ...(outcome ? [makeEvent(seq + 1, 'command/done', { commandId: id, ...outcome })] : []),
+];
+
+test('sent actions are recovered from the session log with their outcome', () => {
+  const start = makeEvent(11, 'turn/start', { turn: 2 });
+  const phase = entries => collectActivity(entries).get(2)?.actions.get(first.id);
+  assert.equal(phase([sent(10, 2)]).phase, 'queued');
+  assert.equal(phase([sent(10, 2), start, claimed(12), delivered(13, 2)]).phase, 'processing');
+  for (const [kind, expected] of [['completed', 'done'], ['error', 'errored'], ['aborted', 'stopped'], ['max-tokens', 'stopped']]) {
+    const entries = [sent(10, 2), start, claimed(12), delivered(13, 2), makeEvent(20, 'turn/end', { turn: 2, reason: { kind } })];
+    assert.equal(phase(entries).phase, expected);
+    assert.equal(phase(entries.slice(3)).phase, expected, 'a window that starts mid-turn still finds the outcome');
+  }
+  const withdrawn = phase([sent(10, 2), makeEvent(12, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' })]);
+  assert.deepEqual([withdrawn.phase, withdrawn.attempt], ['withdrawn', 0]);
+  const typed = makeEvent(10, 'user/message', { role: 'user', content: textParts(first.message), source: { kind: 'user', rpcId: 'typed-by-hand' } });
+  assert.equal(phase([typed]), undefined, 'the same text typed by hand is not this card');
+  assert.equal(collectActivity([null, makeEvent(1, 'agent/inbox/spliced', { inserted: 7 }), makeEvent(2, 'user/message', {})]).size, 0);
+});
+
+test('a sent action stays sent after a reload, and its request id lets the host drop duplicates', async () => {
+  const card = nativeCardEntries({ ...choices, actions: [{ ...first, message: first.label }, second] });
+  const ui = mountPlugin({ entries: card });
+  ui.runtime.click(ui.button(ui.card(choices.title), first.label));
+  await ui.settle();
+  assert.equal(ui.host.promptCalls[0].requestId, requestIdFor(2, first.id, 0));
+  const entries = [...card, sent(10, 2), makeEvent(11, 'turn/start', { turn: 2 }), claimed(12), delivered(13, 2)];
+  const reopened = mountPlugin({ entries });
+  const scope = () => reopened.card(choices.title);
+  assert.equal(reopened.button(scope(), first.label).props.disabled, true);
+  assert.ok(reopened.status(scope()).includes(first.label));
+  reopened.runtime.invoke(reopened.button(scope(), first.label));
+  await reopened.settle();
+  assert.equal(reopened.host.promptCalls.length, 0);
+  const before = reopened.status(scope());
+  reopened.host.eventSource.replace([...entries, makeEvent(20, 'turn/end', { turn: 2, reason: { kind: 'error' } })]);
+  reopened.runtime.flush();
+  assert.notEqual(reopened.status(scope()), before);
+  assert.equal(reopened.button(scope(), second.label).props.disabled, false);
+});
+
+test('a message withdrawn from the queue can be sent again under a new request id', async () => {
+  const card = nativeCardEntries({ ...choices, actions: [{ ...first, message: first.label }, second] });
+  const ui = mountPlugin({ entries: card });
+  ui.runtime.click(ui.button(ui.card(choices.title), first.label));
+  await ui.settle();
+  ui.host.eventSource.replace([...card, sent(10, 2), makeEvent(12, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' })]);
+  ui.runtime.flush();
+  assert.equal(ui.button(ui.card(choices.title), first.label).props.disabled, false);
+  ui.runtime.click(ui.button(ui.card(choices.title), first.label));
+  await ui.settle();
+  assert.equal(ui.host.promptCalls[1].requestId, requestIdFor(2, first.id, 1));
+});
+
+test('dismissal is recorded through the host command, reversible, and closes the write actions', async () => {
+  const card = nativeCardEntries(choices);
+  const ui = mountPlugin({ entries: card });
+  const scope = () => ui.card(choices.title);
+  ui.runtime.click(ui.button(scope(), ui.t('dismiss')));
+  await ui.settle();
+  assert.deepEqual(ui.host.commandCalls, ['/chat-card dismiss {"card":2}']);
+  ui.host.eventSource.replace([...card, ...command(10, 'dismiss {"card":2}', { kind: 'success' })]);
+  ui.runtime.flush();
+  assert.equal(ui.button(scope(), first.label), undefined);
+  assert.ok(ui.runtime.textOf(scope()).includes(ui.t('dismissed')));
+  ui.runtime.click(ui.button(scope(), ui.t('restore')));
+  await ui.settle();
+  assert.equal(ui.host.commandCalls[1], '/chat-card restore {"card":2}');
+  ui.host.eventSource.replace([...card, ...command(10, 'dismiss {"card":2}', { kind: 'error', text: 'no' })]);
+  ui.runtime.flush();
+  assert.ok(ui.button(scope(), first.label), 'a refused dismissal changes nothing');
+  ui.host.commandAccess.set(false);
+  ui.runtime.flush();
+  assert.equal(ui.button(scope(), ui.t('dismiss')), undefined);
+});
+
+test('a later card with the same id replaces the earlier one', () => {
+  const card = { ...choices, id: 'plan' };
+  assert.equal(normalizePreview(card).id, 'plan');
+  assert.equal(normalizePreview({ ...card, id: 'Not Valid' }), null);
+  const later = { ...card, title: '更新后' };
+  const sameTurn = collectPreviews([...nativeCardEntries(card), ...nativeCardEntries(later, { callId: 'b', start: 5 })]);
+  assert.deepEqual(sameTurn.get(1).map(item => item.preview.title), ['更新后']);
+  const entries = [...nativeCardEntries(card), ...nativeCardEntries(later, { callId: 'b', start: 5, turn: 2 })];
+  const ui = mountPlugin({ entries });
+  assert.ok(ui.runtime.textOf(ui.card(choices.title)).includes(ui.t('superseded')));
+  assert.equal(ui.button(ui.card(choices.title), first.label), undefined);
+  assert.ok(mountPlugin({ entries, turn: { turn: 2, status: 'closed' } }).card('更新后'));
+});
+
+const operation = { id: 'deploy', label: '部署服务', params: [{ id: 'replicas', label: '副本', type: 'number', min: 1, max: 5 }],
+  command: ['./deploy', '--replicas={replicas}', '两 地'], undo: ['./rollback'], values: {} };
+const operationCard = normalizePreview({ version: 1, kind: 'rich', title: '上线', theme: 'rose',
+  fields: [{ id: 'replicas', label: '副本', type: 'number', min: 1, max: 5 }, { id: 'memo', label: '备注', type: 'text' }],
+  actions: [{ id: 'go', label: '部署', message: '部署到线上', operation }] });
+const metaEntries = (preview, text = 'receipt') => [
+  makeEvent(1, 'tool/call', { turn: 1, callId: 'card', name: TOOL_NAME }),
+  makeEvent(2, 'tool/result', { turn: 1, meta: preview, message: { source: { callId: 'card' }, content: textParts(text), isError: false } }, 'append'),
+];
+
+test('an operation shows its exact command and runs only through the confirmed host command', async () => {
+  const ui = mountPlugin({ entries: metaEntries(operationCard) });
+  const { card, payload, send } = frameTools(ui, operationCard.title);
+  assert.ok(!payload().includes('./deploy'), 'the frame never learns the command');
+  send({ action: 'go', values: { replicas: null, memo: '' } });
+  assert.equal(ui.button(card(), ui.t('runOperation')), undefined);
+  assert.equal(ui.status(card()), ui.t('missingValues'));
+  send({ action: 'go', values: { replicas: 3, memo: '私下' } });
+  const argv = ['./deploy', '--replicas=3', '两 地'];
+  assert.equal(displayCommand(argv), `./deploy --replicas=3 '两 地'`);
+  assert.ok(ui.runtime.textOf(card()).includes(displayCommand(argv)));
+  assert.ok(ui.runtime.textOf(card()).includes('部署服务'));
+  ui.host.commandAccess.set(false);
+  ui.runtime.flush();
+  assert.equal(ui.button(card(), ui.t('runOperation')), undefined, 'losing access drops the confirmation');
+  ui.host.commandAccess.set(true);
+  ui.runtime.flush();
+  assert.equal(ui.button(card(), ui.t('runOperation')), undefined);
+  send({ action: 'go', values: { replicas: 3, memo: '私下' } });
+  const confirm = ui.button(card(), ui.t('runOperation'));
+  ui.runtime.click(confirm);
+  ui.runtime.invoke(confirm);
+  await ui.settle();
+  assert.deepEqual(ui.host.commandCalls, [`/chat-card run ${JSON.stringify({ card: 2, action: 'go', values: { replicas: 3 }, argv })}`]);
+  assert.equal(ui.host.promptCalls.length, 0);
+});
+
+test('operation progress, output, undo and cancel come from the session log', async () => {
+  const run = outcome => command(10, `run ${JSON.stringify({ card: 2, action: 'go', values: { replicas: 3 }, argv: [] })}`, outcome, 'run');
+  const ui = mountPlugin({ entries: [...metaEntries(operationCard), ...run()] });
+  const { card, send } = frameTools(ui, operationCard.title);
+  const text = () => ui.runtime.textOf(card());
+  assert.ok(text().includes(ui.t('op.running')));
+  send({ action: 'go', values: { replicas: 2, memo: '' } });
+  assert.equal(ui.button(card(), ui.t('runOperation')), undefined);
+  ui.runtime.click(ui.button(card(), ui.t('cancelOperation')));
+  await ui.settle();
+  assert.equal(ui.host.commandCalls.at(-1), '/chat-card cancel {"card":2,"action":"go"}');
+  ui.host.eventSource.replace([...metaEntries(operationCard), ...run({ kind: 'success', text: 'Exit code 0.\n<b>ok</b>' })]);
+  ui.runtime.flush();
+  assert.ok(text().includes(ui.t('op.succeeded')) && text().includes('<b>ok</b>'));
+  assert.equal(ui.button(card(), ui.t('dismiss')), undefined);
+  ui.runtime.click(ui.button(card(), ui.t('undoOperation')));
+  ui.runtime.flush();
+  assert.ok(text().includes('./rollback'));
+  ui.runtime.click(ui.button(card(), ui.t('runOperation')));
+  await ui.settle();
+  assert.equal(ui.host.commandCalls.at(-1), `/chat-card undo ${JSON.stringify({ card: 2, action: 'go', values: { replicas: 3 }, argv: ['./rollback'] })}`);
+  ui.host.eventSource.replace([...metaEntries(operationCard), ...run({ kind: 'error', text: 'Failed: exit code 1.' })]);
+  ui.runtime.flush();
+  assert.ok(text().includes(ui.t('op.failed')));
+  send({ action: 'go', values: { replicas: 2, memo: '' } });
+  assert.ok(ui.button(card(), ui.t('runOperation')), 'a failed run can be confirmed again');
+});
+
+test('a command found outside host metadata is not believed', () => {
+  assert.equal(collectPreviews(metaEntries(undefined, JSON.stringify(operationCard))).size, 0);
+  assert.equal(collectPreviews(metaEntries(operationCard)).get(1).length, 1);
+});
+
+test('while the model is still writing, a text-only outline appears and nothing can be clicked', () => {
+  const ui = mountPlugin({ entries: [] });
+  const view = ui.registrations.find(({ meta }) => meta.name === 'tool.call.toolview');
+  assert.equal(view.meta.key, TOOL_NAME);
+  const reader = object => ({ text: key => (typeof object[key] === 'string' ? object[key] : undefined),
+    value: key => (typeof object[key] === 'string' ? undefined : object[key]), complete: key => key in object, isSealed: false });
+  const show = (phase, args, extra = {}) => {
+    ui.runtime.mount(view.component, { phase, block: { name: TOOL_NAME, args: reader(args), ...extra }, t: ui.t });
+    return ui.runtime.nodes().map(node => node.type);
+  };
+  const root = () => ui.runtime.textOf(ui.runtime.nodes()[0]);
+  show('preparing', {});
+  assert.ok(root().includes(ui.t('writing')));
+  const types = show('preparing', { title: '部署<img>', html: '<button data-action="go">x</button><style>p{}</style><p>说明 &amp; 步骤</p><scr', blocks: [null, 7,
+    { type: 'steps', title: '步骤', items: [{ label: '准备' }, null] }, { type: 'table', columns: ['甲'], rows: 3 }], actions: [first, { label: 5 }] });
+  for (const expected of ['部署<img>', '步骤', '准备', '甲', first.label]) assert.ok(root().includes(expected), expected);
+  assert.ok(!root().includes(first.message) && !root().includes('p{}'));
+  assert.ok(!types.includes('button') && !types.includes('iframe'));
+  show('start', { title: 5, blocks: 'x', actions: {} });
+  assert.ok(root().includes(ui.t('writing')));
+  show('result', { title: '部署' }, { isError: false });
+  assert.ok(root().includes('部署') && root().includes(ui.t('ready')));
+  show('result', { title: '部署' }, { isError: true, content: textParts('Invalid preview.') });
+  assert.ok(root().includes(ui.t('rejected')) && root().includes('Invalid preview.'));
 });

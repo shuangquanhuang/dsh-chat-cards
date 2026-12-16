@@ -1,4 +1,5 @@
-import { normalizePreview, TOOL_NAME } from './protocol.js';
+import { normalizePreview, THEMES, TOOL_NAME } from './protocol.js';
+import { describeOperations, mountOperations, readOperations, resolveOperations } from './operations.js';
 
 export const name = 'local-html-preview';
 export const inject = ['tools'];
@@ -8,9 +9,10 @@ const schema = {
   required: ['version', 'kind', 'title', 'actions'],
   properties: {
     version: { type: 'integer', const: 1 },
+    id: { type: 'string', description: 'Optional lowercase card identifier, up to 32 characters. Showing another card with the same id replaces this one, for example to update progress or correct a plan.' },
     kind: { type: 'string', enum: ['choices', 'html', 'rich'] },
     title: { type: 'string', description: 'Visible heading, up to 160 characters.' },
-    html: { type: 'string', description: 'HTML fragment, required for html and rich. html: allowlisted text, lists, headings, tables and <button data-action="id">, up to 16,000 characters; scripts, custom styles, links and external resources are omitted. rich: self-contained layout rendered open at full width and auto-height with bespoke inline CSS; supports <style>, style attributes, CSS-only radio/checkbox/label/details controls and <button data-action="id">, up to 64,000 characters; use the theme variables --dsh-bg, --dsh-surface, --dsh-fg, --dsh-muted, --dsh-border, --dsh-accent, --dsh-success, --dsh-warning and --dsh-danger so the card follows light and dark mode; scripts, links, images, forms, SVG and external resources are omitted.' },
+    html: { type: 'string', description: 'HTML fragment. Required for html; optional for rich when blocks, charts or fields carry the content. html: allowlisted text, lists, headings, tables and <button data-action="id">, up to 16,000 characters; scripts, custom styles, links and external resources are omitted. rich: self-contained layout rendered open at full width and auto-height with bespoke inline CSS; supports <style>, style attributes, CSS-only radio/checkbox/label/details controls and <button data-action="id">, up to 64,000 characters; use the theme variables --dsh-bg, --dsh-surface, --dsh-fg, --dsh-muted, --dsh-border, --dsh-accent, --dsh-success, --dsh-warning and --dsh-danger so the card follows light and dark mode; scripts, links, images, forms, SVG and external resources are omitted.' },
     actions: {
       type: 'array', description: 'At most five actions. Choices require at least two. html and rich can use an empty list for a read-only preview.',
       items: {
@@ -18,7 +20,12 @@ const schema = {
         properties: {
           id: { type: 'string', description: 'Unique lowercase identifier, up to 32 characters.' },
           label: { type: 'string', description: 'Unique visible label, up to 64 characters.' },
-          message: { type: 'string', description: 'Plain text to send when the user selects a choice or confirms an HTML action, up to 240 characters.' },
+          message: { type: 'string', description: 'Plain text to send when the user selects a choice or confirms an HTML action, up to 240 characters. With operation, it is shown as the explanation and nothing is sent.' },
+          operation: { type: 'string', description: 'Id of an operation the user configured for this plugin; the tool description lists them. The user sees the exact command and confirms it. You can never supply a command. Every parameter needs a field with the same id and type, or a fixed value in params.' },
+          params: {
+            type: 'array', description: 'Fixed parameter values of the operation.',
+            items: { type: 'object', additionalProperties: false, required: ['id', 'value'], properties: { id: { type: 'string' }, value: { type: 'string' } } },
+          },
         },
       },
     },
@@ -41,13 +48,42 @@ const schema = {
         },
       },
     },
+    theme: { type: 'string', enum: THEMES, description: 'rich only. Built-in color theme with matching light and dark versions. Omit for the host accent.' },
+    blocks: {
+      type: 'array', description: 'rich only, at most eight built-in layout blocks drawn by the plugin from data; prefer them to hand-written HTML for common cards. stats: items with label, value, optional note and tone. options: items to compare with label, optional badge, note, points; set field to a choice or multi field and each item value to one of its option values to make the cards selectable. steps: items with label, note, state. progress: items with label, percent, note. facts: items with label, value. table: columns and rows. callout: text and tone. Place one with <div data-block="block-id"></div>; unplaced blocks follow the html.',
+      items: {
+        type: 'object', additionalProperties: false, required: ['id', 'type'],
+        properties: {
+          id: { type: 'string', description: 'Unique lowercase identifier, up to 32 characters.' },
+          type: { type: 'string', enum: ['stats', 'options', 'steps', 'progress', 'facts', 'table', 'callout'] },
+          title: { type: 'string', description: 'Up to 80 characters.' },
+          text: { type: 'string', description: 'callout only, up to 600 characters.' },
+          tone: { type: 'string', enum: ['good', 'warn', 'bad'], description: 'callout only.' },
+          field: { type: 'string', description: 'options only: id of the choice or multi field these cards select. List every option exactly once.' },
+          columns: { type: 'array', description: 'table only, 1 to 8 headings.', items: { type: 'string' } },
+          rows: { type: 'array', description: 'table only, at most 40 rows with one text per column.', items: { type: 'array', items: { type: 'string' } } },
+          items: {
+            type: 'array', description: '1 to 12 entries for every type except table and callout.',
+            items: {
+              type: 'object', additionalProperties: false, required: ['label'],
+              properties: {
+                label: { type: 'string' }, value: { type: 'string' }, note: { type: 'string' }, badge: { type: 'string' },
+                points: { type: 'array', items: { type: 'string' } }, percent: { type: 'number' },
+                tone: { type: 'string', enum: ['good', 'warn', 'bad'] },
+                state: { type: 'string', enum: ['done', 'active', 'todo', 'failed'] },
+              },
+            },
+          },
+        },
+      },
+    },
     charts: {
       type: 'array', description: 'rich only, at most four charts drawn by the plugin from data. Place one with <div data-chart="chart-id"></div>; unplaced charts follow the html. Use one unit per chart.',
       items: {
         type: 'object', additionalProperties: false, required: ['id', 'type', 'title', 'labels', 'series'],
         properties: {
           id: { type: 'string', description: 'Unique lowercase identifier, up to 32 characters.' },
-          type: { type: 'string', enum: ['bar', 'line'], description: 'bar compares categories; line shows change over an ordered axis.' },
+          type: { type: 'string', enum: ['bar', 'line', 'stacked', 'area', 'hbar', 'donut'], description: 'bar compares categories; hbar does so with long labels; line and area show change over an ordered axis; stacked shows parts of each total; donut shows shares of one whole (one series, at most 6 labels). All but bar and line need values of zero or more.' },
           title: { type: 'string', description: 'Up to 80 characters.' },
           unit: { type: 'string', description: 'Unit of every value, up to 16 characters.' },
           labels: { type: 'array', description: '1 to 24 category or time labels.', items: { type: 'string' } },
@@ -64,11 +100,14 @@ const schema = {
   },
 };
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
+  const defaultTheme = THEMES.includes(config?.theme) ? config.theme : undefined;
+  const operations = readOperations(config?.operations, text => ctx.logger?.warn?.(text));
+  if (ctx.inject) ctx.inject(['commands'], inner => mountOperations(inner, operations));
   ctx.tools.register({
     name: TOOL_NAME,
     host: 'independent',
-    description: 'Show an optional interactive preview below the completed reply in DSH Desktop or Web. Prefer choices for follow-up buttons, html for simple allowlisted document fragments, and rich for a self-contained, colorful CSS layout shown open inline (CSS-only controls work; author scripts are not accepted). rich also collects choices and parameters through fields and draws bar or line charts from data, which suits option comparisons, parameter setup and pre-flight checklists. The tool returns immediately. Use ask_user_question if the answer is required before continuing.',
+    description: 'Show an optional interactive preview below the completed reply in DSH Desktop or Web. Prefer choices for follow-up buttons, html for simple allowlisted document fragments, and rich for a self-contained, colorful CSS layout shown open inline (CSS-only controls work; author scripts are not accepted). rich also collects choices and parameters through fields and draws charts and ready-made blocks (stats, selectable option cards, steps, progress, facts, tables, callouts) from data, which suits option comparisons, parameter setup and pre-flight checklists. The tool returns immediately. Use ask_user_question if the answer is required before continuing.' + describeOperations(operations),
     parameters: schema,
     output: {
       schema,
@@ -77,8 +116,9 @@ export function apply(ctx) {
       presentationMeta: (_args, preview) => preview,
     },
     async execute(args) {
-      const preview = normalizePreview(args);
-      if (!preview) throw new Error('Invalid preview. Check the kind, title, HTML, distinct action IDs and labels, and, for rich only, fields (they need an action) and charts (one finite value per label).');
+      const preview = normalizePreview(resolveOperations(args, operations));
+      if (!preview) throw new Error('Invalid preview. Check the kind, title, HTML, distinct action IDs and labels, and, for rich only, fields (they need an action), blocks (each type needs its own data), operation parameters (each needs a matching field or fixed value) and charts (one finite value per label).');
+      if (preview.kind === 'rich' && !preview.theme && defaultTheme) return { ...preview, theme: defaultTheme };
       return preview;
     },
   });
