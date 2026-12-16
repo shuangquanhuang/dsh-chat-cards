@@ -7,7 +7,7 @@ import {
   CHANNEL, TOOL_NAME, normalizePreview, collectPreviews, readFrameAction, readFrameHeight, readFrameState, composeMessage,
   collectActivity, collectTruncations, requestIdFor, displayCommand,
 } from './protocol.js';
-import { frameDocument } from './frame.js';
+import { frameDocument, themeBootstrap } from './frame.js';
 
 const first = { id: 'summary', label: '摘要', message: '请给摘要' };
 const second = { id: 'detail', label: '详细', message: '请详细解释' };
@@ -1224,6 +1224,26 @@ test('rich frames receive fields, charts and the host theme without message bodi
   assert.ok(document.includes('"scheme":"dark"'));
   assert.equal(document.match(/<\/script>/g)?.length, 1);
   assert.ok(!document.includes(first.message));
+});
+
+test('a see-through host background never becomes invisible text inside a card', () => {
+  const computed = { transparent: 'rgba(0, 0, 0, 0)', 'rgb(0 0 0 / 40%)': 'rgba(0, 0, 0, 0.4)',
+    'color-mix(in srgb, red, transparent)': 'color(srgb 1 0 0 / 0.5)', '#151517': 'rgb(21, 21, 23)' };
+  const vars = {};
+  const style = { color: '', setProperty: (name, value) => { vars[name] = value; } };
+  let receive;
+  const root = { style };
+  const context = { document: { documentElement: root }, parent: {}, getComputedStyle: () => ({ color: computed[style.color] ?? 'rgb(0, 0, 0)' }),
+    window: { addEventListener: (_, listener) => { receive = listener; } } };
+  const theme = value => ({ scheme: 'dark', vars: { '--dsh-bg': value } });
+  runInNewContext(`(${themeBootstrap.toString()})(payload)`, { ...context, payload: { theme: theme('transparent'), token: 't', channel: 'c' } });
+  // The page stays see-through, while authors who put --dsh-bg text on an accent still get a solid color.
+  assert.deepEqual([vars['--dsh-page'], vars['--dsh-bg'], style.color], ['transparent', 'Canvas', '']);
+  for (const value of Object.keys(computed)) {
+    receive({ source: context.parent, data: { channel: 'c', token: 't', theme: theme(value) } });
+    assert.deepEqual([vars['--dsh-page'], vars['--dsh-bg']], [value, value === '#151517' ? value : 'Canvas'], value);
+  }
+  assert.match(frameDocument(decision, 'abcdef', true, 'Empty', 'zh'), /body \{ background: var\(--dsh-page\)/);
 });
 
 const option = (label, extra = {}) => ({ label, ...extra });

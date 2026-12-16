@@ -124,8 +124,8 @@ const PALETTES = {
 
 const BLOCK_STYLE = `${Object.entries(PALETTES).map(([name, [light, dark]]) => `
       main[data-palette=${name}] { --dsh-accent: light-dark(${light}, ${dark}); }`).join('')}
-      main[data-palette] { --dsh-surface: color-mix(in srgb, var(--dsh-accent) 9%, var(--dsh-bg));
-        --dsh-border: color-mix(in srgb, var(--dsh-accent) 30%, var(--dsh-bg)); accent-color: var(--dsh-accent); }
+      main[data-palette] { --dsh-surface: color-mix(in srgb, var(--dsh-accent) 9%, var(--dsh-page));
+        --dsh-border: color-mix(in srgb, var(--dsh-accent) 30%, var(--dsh-page)); accent-color: var(--dsh-accent); }
       .dsh-block { margin: 12px 0; line-height: 1.5; } .dsh-block h3 { margin: 0 0 8px; font-size: 14px; }
       .dsh-block p { margin: 0; } .dsh-items { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
       .dsh-stats .dsh-items { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }

@@ -10,6 +10,15 @@ function themeBootstrap({ theme, token, channel }) {
     for (const [name, value] of Object.entries(next.vars ?? {})) {
       if (name.startsWith('--dsh-')) root.style.setProperty(name, value);
     }
+    // A wallpaper can make the host background see-through. The page keeps that, but authors also use --dsh-bg
+    // as the text color on an accent, so it must stay solid there.
+    const background = next.vars?.['--dsh-bg'];
+    if (!background) return;
+    root.style.color = background;
+    const seeThrough = /^rgba|\//.test(getComputedStyle(root).color);
+    root.style.color = '';
+    root.style.setProperty('--dsh-page', background);
+    root.style.setProperty('--dsh-bg', seeThrough ? 'Canvas' : background);
   }
   apply(theme);
   window.addEventListener('message', ({ source, data }) => {
@@ -560,7 +569,7 @@ function richBootstrap({ html, actions, autoActions, fields, blocks, charts, pal
 }
 
 const THEME_STYLE = `:root { color-scheme: light dark; font: 14px system-ui, sans-serif;
-        --dsh-bg: Canvas; --dsh-surface: Canvas; --dsh-fg: CanvasText; --dsh-muted: GrayText;
+        --dsh-page: Canvas; --dsh-bg: Canvas; --dsh-surface: Canvas; --dsh-fg: CanvasText; --dsh-muted: GrayText;
         --dsh-border: color-mix(in srgb, CanvasText 18%, transparent); --dsh-accent: light-dark(#257de0, #338ced);
         --dsh-success: light-dark(#008a17, #0aac23); --dsh-warning: light-dark(#f2a600, #d28e05); --dsh-danger: light-dark(#ec4647, #eb6263); }`;
 const RICH_STYLE = `
@@ -583,7 +592,7 @@ const RICH_STYLE = `
       .dsh-field { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 12px 0; padding: 0; border: 0; }
       .dsh-field legend, .dsh-field > span { font-weight: 600; padding: 0; margin-bottom: 4px; }
       .dsh-field input:not([type=radio], [type=checkbox]), .dsh-actions button { font: inherit; padding: 6px 10px; border-radius: 8px;
-        border: 1px solid var(--dsh-border); background: var(--dsh-bg); color: var(--dsh-fg); max-width: 100%; box-sizing: border-box; }
+        border: 1px solid var(--dsh-border); background: var(--dsh-page); color: var(--dsh-fg); max-width: 100%; box-sizing: border-box; }
       .dsh-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }`;
 
 function framePayload(preview, token, writable, emptyLabel, { theme = null, state = null } = {}) {
@@ -608,7 +617,7 @@ function richDocument(preview, token, writable, emptyLabel, language = 'en', vie
     <style>
       ${THEME_STYLE}${RICH_STYLE}${BLOCK_STYLE}
       html, body { margin: 0; }
-      body { background: var(--dsh-bg); color: var(--dsh-fg); overflow-wrap: anywhere; }
+      body { background: var(--dsh-page); color: var(--dsh-fg); overflow-wrap: anywhere; }
       main { display: flow-root; }
     </style></head><body><main></main><script nonce="${token}">
       const payload = ${payload};
@@ -626,7 +635,7 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en', vi
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style nonce="${token}">
       ${THEME_STYLE}
-      body { margin: 0; padding: 12px; background: var(--dsh-bg); color: var(--dsh-fg); overflow-wrap: anywhere; }
+      body { margin: 0; padding: 12px; background: var(--dsh-page); color: var(--dsh-fg); overflow-wrap: anywhere; }
       h1, h2, h3, h4 { margin-block: .45em; } p { margin-block: .5em; }
       pre { white-space: pre-wrap; } table { border-collapse: collapse; max-width: 100%; }
       td, th { padding: .35em .55em; border: 1px solid var(--dsh-border); text-align: start; }
@@ -638,4 +647,4 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en', vi
     </script></body></html>`;
 }
 
-export { frameDocument };
+export { frameDocument, themeBootstrap };
