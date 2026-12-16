@@ -160,7 +160,7 @@ function optionalTexts(source, limits) {
 function normalizeItem(item, type) {
   if (!item || typeof item !== 'object' || !boundedText(item.label, 80)) return null;
   const texts = optionalTexts(item, type === 'options' ? { value: 64, badge: 24, note: 300 }
-    : type === 'facts' ? { value: 300 } : type === 'stats' ? { value: 40, note: 120 } : { note: 300 });
+    : type === 'tree' ? { badge: 24, note: 120 } : type === 'facts' ? { value: 300 } : type === 'stats' ? { value: 40, note: 120 } : { note: 300 });
   if (!texts || ((type === 'stats' || type === 'facts') && !texts.value)) return null;
   // Option values identify a declared choice, so they stay untrimmed.
   const result = { label: item.label.trim(), ...texts, ...(type === 'options' && texts.value ? { value: item.value } : {}) };
@@ -183,6 +183,24 @@ function normalizeItem(item, type) {
   return result;
 }
 
+/**
+ * Outline levels become exact depths: each entry hangs under the nearest shallower entry above it, so an
+ * outline that starts at 1 or skips a level still has one reading.
+ */
+function normalizeTree(items) {
+  const open = [];
+  const result = [];
+  for (const item of items) {
+    const entry = normalizeItem(item, 'tree');
+    const level = item?.level === undefined ? 0 : item.level;
+    if (!entry || !Number.isInteger(level) || level < 0 || level > 8) return null;
+    while (open.length && open.at(-1) >= level) open.pop();
+    result.push({ ...entry, level: open.length });
+    open.push(level);
+  }
+  return result;
+}
+
 /** One built-in layout block. Unknown keys are dropped; every kept value is plain text or a bounded number. */
 function normalizeBlock(block, fields) {
   const { id, type, items, columns, rows, field } = block;
@@ -199,6 +217,10 @@ function normalizeBlock(block, fields) {
       || !Array.isArray(rows) || rows.length > 40
       || !rows.every(row => Array.isArray(row) && row.length === columns.length && row.every(cell))) return null;
     return { ...result, columns: [...columns], rows: rows.map(row => [...row]) };
+  }
+  if (type === 'tree') {
+    const outline = Array.isArray(items) && items.length >= 1 && items.length <= 60 ? normalizeTree(items) : null;
+    return outline && { ...result, items: outline };
   }
   if (!['stats', 'options', 'steps', 'progress', 'facts'].includes(type)) return null;
   if (!Array.isArray(items) || items.length < 1 || items.length > 12) return null;

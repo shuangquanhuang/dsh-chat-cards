@@ -164,7 +164,7 @@ function optionalTexts(source, limits) {
 function normalizeItem(item, type) {
   if (!item || typeof item !== 'object' || !boundedText(item.label, 80)) return null;
   const texts = optionalTexts(item, type === 'options' ? { value: 64, badge: 24, note: 300 }
-    : type === 'facts' ? { value: 300 } : type === 'stats' ? { value: 40, note: 120 } : { note: 300 });
+    : type === 'tree' ? { badge: 24, note: 120 } : type === 'facts' ? { value: 300 } : type === 'stats' ? { value: 40, note: 120 } : { note: 300 });
   if (!texts || ((type === 'stats' || type === 'facts') && !texts.value)) return null;
   // Option values identify a declared choice, so they stay untrimmed.
   const result = { label: item.label.trim(), ...texts, ...(type === 'options' && texts.value ? { value: item.value } : {}) };
@@ -187,6 +187,24 @@ function normalizeItem(item, type) {
   return result;
 }
 
+/**
+ * Outline levels become exact depths: each entry hangs under the nearest shallower entry above it, so an
+ * outline that starts at 1 or skips a level still has one reading.
+ */
+function normalizeTree(items) {
+  const open = [];
+  const result = [];
+  for (const item of items) {
+    const entry = normalizeItem(item, 'tree');
+    const level = item?.level === undefined ? 0 : item.level;
+    if (!entry || !Number.isInteger(level) || level < 0 || level > 8) return null;
+    while (open.length && open.at(-1) >= level) open.pop();
+    result.push({ ...entry, level: open.length });
+    open.push(level);
+  }
+  return result;
+}
+
 /** One built-in layout block. Unknown keys are dropped; every kept value is plain text or a bounded number. */
 function normalizeBlock(block, fields) {
   const { id, type, items, columns, rows, field } = block;
@@ -203,6 +221,10 @@ function normalizeBlock(block, fields) {
       || !Array.isArray(rows) || rows.length > 40
       || !rows.every(row => Array.isArray(row) && row.length === columns.length && row.every(cell))) return null;
     return { ...result, columns: [...columns], rows: rows.map(row => [...row]) };
+  }
+  if (type === 'tree') {
+    const outline = Array.isArray(items) && items.length >= 1 && items.length <= 60 ? normalizeTree(items) : null;
+    return outline && { ...result, items: outline };
   }
   if (!['stats', 'options', 'steps', 'progress', 'facts'].includes(type)) return null;
   if (!Array.isArray(items) || items.length < 1 || items.length > 12) return null;
@@ -587,6 +609,25 @@ function blockElement(block, bindOption) {
     return section;
   }
 
+  if (block.type === 'tree') {
+    const lists = [node('ul')];
+    for (const item of block.items) {
+      const entry = node('li');
+      const head = node('div', 'dsh-node');
+      head.append(node('span', '', item.label));
+      add(head, 'span', 'dsh-badge', item.badge);
+      add(head, 'span', 'dsh-note', item.note);
+      entry.append(head);
+      lists.length = item.level + 1;
+      const parent = lists[item.level];
+      if (item.level > 0 && !parent.parentNode) lists[item.level - 1].lastChild.append(parent);
+      parent.append(entry);
+      lists.push(node('ul'));
+    }
+    section.append(lists[0]);
+    return section;
+  }
+
   const list = node(block.type === 'steps' ? 'ol' : 'div', 'dsh-items');
   for (const item of block.items) {
     if (block.type === 'facts') {
@@ -685,6 +726,13 @@ const BLOCK_STYLE = `${Object.entries(PALETTES).map(([name, [light, dark]]) => `
       .dsh-callout[data-tone=good] { border-inline-start-color: var(--dsh-success); }
       .dsh-callout[data-tone=warn] { border-inline-start-color: var(--dsh-warning); }
       .dsh-callout[data-tone=bad] { border-inline-start-color: var(--dsh-danger); }
+      .dsh-tree ul { margin: 0; padding: 0; list-style: none; } .dsh-tree ul ul { padding-inline-start: 26px; }
+      .dsh-tree li { position: relative; } .dsh-node { display: inline-flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; max-width: 100%;
+        box-sizing: border-box; margin: 3px 0; padding: 3px 10px; border: 1px solid var(--dsh-border); border-radius: 8px; background: var(--dsh-surface); }
+      .dsh-node > * { min-width: 0; overflow-wrap: anywhere; } .dsh-tree > ul > li > .dsh-node { border-color: var(--dsh-accent); font-weight: 600; }
+      .dsh-tree ul ul > li::before, .dsh-tree ul ul > li:not(:last-child)::after { position: absolute; inset-inline-start: -14px; top: 0; content: "";
+        border: 0 solid color-mix(in srgb, var(--dsh-muted) 55%, transparent); border-inline-start-width: 1px; }
+      .dsh-tree ul ul > li::before { width: 13px; height: 18px; border-bottom-width: 1px; } .dsh-tree ul ul > li:not(:last-child)::after { bottom: 0; }
       .dsh-item[data-tone] .dsh-change::before { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-inline-end: 5px; content: ""; }
       [data-tone=good] .dsh-change::before { background: var(--dsh-success); }
       [data-tone=warn] .dsh-change::before { background: var(--dsh-warning); }
@@ -999,7 +1047,7 @@ function previewBootstrap({ html, actions, token, channel, writable, emptyLabel 
   }
 }
 
-function richBootstrap({ html, actions, fields, blocks, charts, palette, state, limits, token, channel, writable, emptyLabel }, drawChart, drawBlock) {
+function richBootstrap({ html, actions, autoActions, fields, blocks, charts, palette, state, limits, token, channel, writable, emptyLabel }, drawChart, drawBlock) {
   const tags = new Set(('article aside b blockquote br button caption code dd details div dl dt em '
     + 'figcaption figure h1 h2 h3 h4 hr i input kbd label li ol output p pre s section small span strong '
     + 'style summary table tbody td th thead tr ul').split(' '));
@@ -1180,14 +1228,12 @@ function richBootstrap({ html, actions, fields, blocks, charts, palette, state, 
   copy(source.content.childNodes, root, 0);
   for (const block of pendingBlocks.values()) root.append(drawBlock(block, bindOption));
   for (const chart of pendingCharts.values()) root.append(drawChart(chart));
-  if (fields.length) {
-    root.append(...fields.filter(field => controls.get(field.id).length === 0).map(defaultField));
-    if (unplacedActions.size) {
-      const row = document.createElement('div');
-      row.className = 'dsh-actions';
-      row.append(...[...unplacedActions].map(actionButton));
-      root.append(row);
-    }
+  root.append(...fields.filter(field => controls.get(field.id).length === 0).map(defaultField));
+  if (autoActions && unplacedActions.size) {
+    const row = document.createElement('div');
+    row.className = 'dsh-actions';
+    row.append(...[...unplacedActions].map(actionButton));
+    root.append(row);
   }
 
   const viewControls = [...root.querySelectorAll('input, details')];
@@ -1281,6 +1327,8 @@ function framePayload(preview, token, writable, emptyLabel, { theme = null, stat
   return JSON.stringify({
     html: preview.html,
     actions: preview.actions.map(({ id, label }) => ({ id, label })),
+    // HTML on its own may leave an action out on purpose; a card drawn from data has no other place for its buttons.
+    autoActions: Boolean(preview.fields || preview.blocks || preview.charts),
     fields: preview.fields ?? [], blocks: preview.blocks ?? [], charts: preview.charts ?? [], palette: preview.theme ?? null,
     limits: { text: TEXT_VALUE_LIMIT, state: STATE_LIMIT },
     channel: CHANNEL, token, writable, emptyLabel, theme, state,

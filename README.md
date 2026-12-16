@@ -25,7 +25,7 @@
 - `version: 1, kind: "html"` 显示可打开和关闭的 HTML 片段。支持常见文本、列表和表格标签，以及 `<button data-action="action-id">`。按钮外观和标签由插件生成。用户查看待发送的文本并确认后，插件才提交消息。
 - `version: 1, kind: "rich"` 直接在回复下方显示适配宽度的富预览（无需点击展开，高度随内容自动调整）。支持内联 `<style>`、`style` 属性以及文本、列表、表格、`details` 等语义标签，可用 `input[type=radio|checkbox]`、`label` 和 `:checked` / `:has()` 实现纯 CSS 交互。最多 64,000 字符；`<button data-action="action-id">` 仍走声明的 `actions` 和确认流程。不接受作者脚本、链接、图片、SVG、表单提交或外部资源。
 - `fields`（仅 `rich`，最多 8 个）声明用户要填的内容：`choice` 单选、`multi` 多选、`number` 数字、`text` 短文本。在 HTML 里用 `<input name="字段 id">` 摆放，`<output for="字段 id">` 显示当前数值；没摆放的字段和按钮会自动补在末尾。点击按钮后，插件校验填写内容并拼出完整消息，用户确认后原样发送。
-- `blocks`（仅 `rich`，最多 8 个）是内置卡片模块，模型只填数据，不用写 HTML：`stats` 指标、`options` 方案对比（设置 `field` 后可直接点选）、`steps` 步骤、`progress` 进度、`facts` 信息列表、`table` 表格、`callout` 提示。用 `<div data-block="模块 id"></div>` 摆放，也可以完全省略 `html`。
+- `blocks`（仅 `rich`，最多 8 个）是内置卡片模块，模型只填数据，不用写 HTML：`tree` 树状图（组织结构、目录、脑图，最多 60 个节点，每个节点只需 `label` 和层级 `level`）、`stats` 指标、`options` 方案对比（设置 `field` 后可直接点选）、`steps` 步骤、`progress` 进度、`facts` 信息列表、`table` 表格、`callout` 提示。用 `<div data-block="模块 id"></div>` 摆放，也可以完全省略 `html`。
 - `theme`（仅 `rich`）选择内置主题：`ocean`、`forest`、`sunset`、`violet`、`rose`、`graphite`，都有明暗两套颜色。不写时跟随 DSH。
 - `id` 是可选的卡片标识。再次发送同一 `id` 的卡片会取代旧卡片，旧卡片不能再操作。
 - `charts`（仅 `rich`，最多 4 个）由插件根据数据绘制 `bar` 柱状、`hbar` 横向柱状、`stacked` 堆叠、`line` 折线、`area` 面积或 `donut` 环形图，用 `<div data-chart="图表 id"></div>` 摆放，带悬停提示和数据表。
@@ -33,6 +33,25 @@
 - 勾选、填写和展开状态保存在当前浏览器的 localStorage（明文，最近 50 张卡片），刷新后恢复，不会上传。
 - “暂不需要”会写入会话记录并收起卡片，可以恢复。模型在下一轮对话中会得知。
 - `actions` 每项包含 `id`、`label`、`message`，也可以用 `operation` 指定一个已登记的操作。发送走 DSH 自带的 `session/prompt` 权限校验。需要模型等着用户回答时，应使用 `ask_user_question`。
+
+## 模型想太久、输出被截断怎么办
+
+模型如果在思考里反复设计 HTML 和 CSS，可能用完一次回复的输出上限，卡片就出不来。插件这边做了三件事：
+
+- 工具说明要求模型直接用 `blocks` 和 `charts` 填数据，不设计样式，`html` 只作最后手段。
+- 树状图、对比、步骤等常见内容都有内置模块，样式由插件绘制。
+- 卡片数据有误时，错误信息会指出是哪一项、需要什么，模型只改这一项。
+
+插件改不了模型的输出上限和思考强度，需要在 DSH 的模型配置里设置。走 `llm-pi-ai` 的自定义模型，请给模型写上 `maxTokens`。如果同时装了 `billion-context`，长会话里没写 `maxTokens` 的模型可能只剩 4,096 个输出 token：
+
+```yaml
+models:
+  - id: your-model
+    contextWindow: 1048576
+    maxTokens: 65536
+```
+
+思考强度在 DSH 里选低档，或在服务商一级写 `reasoning: low` 作为默认值。
 
 ## 登记操作
 

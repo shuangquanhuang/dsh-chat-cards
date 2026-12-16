@@ -308,7 +308,7 @@ function previewBootstrap({ html, actions, token, channel, writable, emptyLabel 
   }
 }
 
-function richBootstrap({ html, actions, fields, blocks, charts, palette, state, limits, token, channel, writable, emptyLabel }, drawChart, drawBlock) {
+function richBootstrap({ html, actions, autoActions, fields, blocks, charts, palette, state, limits, token, channel, writable, emptyLabel }, drawChart, drawBlock) {
   const tags = new Set(('article aside b blockquote br button caption code dd details div dl dt em '
     + 'figcaption figure h1 h2 h3 h4 hr i input kbd label li ol output p pre s section small span strong '
     + 'style summary table tbody td th thead tr ul').split(' '));
@@ -489,14 +489,12 @@ function richBootstrap({ html, actions, fields, blocks, charts, palette, state, 
   copy(source.content.childNodes, root, 0);
   for (const block of pendingBlocks.values()) root.append(drawBlock(block, bindOption));
   for (const chart of pendingCharts.values()) root.append(drawChart(chart));
-  if (fields.length) {
-    root.append(...fields.filter(field => controls.get(field.id).length === 0).map(defaultField));
-    if (unplacedActions.size) {
-      const row = document.createElement('div');
-      row.className = 'dsh-actions';
-      row.append(...[...unplacedActions].map(actionButton));
-      root.append(row);
-    }
+  root.append(...fields.filter(field => controls.get(field.id).length === 0).map(defaultField));
+  if (autoActions && unplacedActions.size) {
+    const row = document.createElement('div');
+    row.className = 'dsh-actions';
+    row.append(...[...unplacedActions].map(actionButton));
+    root.append(row);
   }
 
   const viewControls = [...root.querySelectorAll('input, details')];
@@ -590,6 +588,8 @@ function framePayload(preview, token, writable, emptyLabel, { theme = null, stat
   return JSON.stringify({
     html: preview.html,
     actions: preview.actions.map(({ id, label }) => ({ id, label })),
+    // HTML on its own may leave an action out on purpose; a card drawn from data has no other place for its buttons.
+    autoActions: Boolean(preview.fields || preview.blocks || preview.charts),
     fields: preview.fields ?? [], blocks: preview.blocks ?? [], charts: preview.charts ?? [], palette: preview.theme ?? null,
     limits: { text: TEXT_VALUE_LIMIT, state: STATE_LIMIT },
     channel: CHANNEL, token, writable, emptyLabel, theme, state,

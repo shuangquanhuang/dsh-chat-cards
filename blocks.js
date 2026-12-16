@@ -37,6 +37,25 @@ function blockElement(block, bindOption) {
     return section;
   }
 
+  if (block.type === 'tree') {
+    const lists = [node('ul')];
+    for (const item of block.items) {
+      const entry = node('li');
+      const head = node('div', 'dsh-node');
+      head.append(node('span', '', item.label));
+      add(head, 'span', 'dsh-badge', item.badge);
+      add(head, 'span', 'dsh-note', item.note);
+      entry.append(head);
+      lists.length = item.level + 1;
+      const parent = lists[item.level];
+      if (item.level > 0 && !parent.parentNode) lists[item.level - 1].lastChild.append(parent);
+      parent.append(entry);
+      lists.push(node('ul'));
+    }
+    section.append(lists[0]);
+    return section;
+  }
+
   const list = node(block.type === 'steps' ? 'ol' : 'div', 'dsh-items');
   for (const item of block.items) {
     if (block.type === 'facts') {
@@ -135,6 +154,13 @@ const BLOCK_STYLE = `${Object.entries(PALETTES).map(([name, [light, dark]]) => `
       .dsh-callout[data-tone=good] { border-inline-start-color: var(--dsh-success); }
       .dsh-callout[data-tone=warn] { border-inline-start-color: var(--dsh-warning); }
       .dsh-callout[data-tone=bad] { border-inline-start-color: var(--dsh-danger); }
+      .dsh-tree ul { margin: 0; padding: 0; list-style: none; } .dsh-tree ul ul { padding-inline-start: 26px; }
+      .dsh-tree li { position: relative; } .dsh-node { display: inline-flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; max-width: 100%;
+        box-sizing: border-box; margin: 3px 0; padding: 3px 10px; border: 1px solid var(--dsh-border); border-radius: 8px; background: var(--dsh-surface); }
+      .dsh-node > * { min-width: 0; overflow-wrap: anywhere; } .dsh-tree > ul > li > .dsh-node { border-color: var(--dsh-accent); font-weight: 600; }
+      .dsh-tree ul ul > li::before, .dsh-tree ul ul > li:not(:last-child)::after { position: absolute; inset-inline-start: -14px; top: 0; content: "";
+        border: 0 solid color-mix(in srgb, var(--dsh-muted) 55%, transparent); border-inline-start-width: 1px; }
+      .dsh-tree ul ul > li::before { width: 13px; height: 18px; border-bottom-width: 1px; } .dsh-tree ul ul > li:not(:last-child)::after { bottom: 0; }
       .dsh-item[data-tone] .dsh-change::before { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-inline-end: 5px; content: ""; }
       [data-tone=good] .dsh-change::before { background: var(--dsh-success); }
       [data-tone=warn] .dsh-change::before { background: var(--dsh-warning); }

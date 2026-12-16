@@ -1260,6 +1260,59 @@ test('built-in blocks and themes replace html, and only declared shapes pass', (
   assert.equal(normalizePreview({ version: 1, kind: 'rich', title: '空', actions: [] }), null, 'a rich card needs some content');
 });
 
+test('a tree needs only an outline of labels and levels', () => {
+  const tree = (items, extra = {}) => normalizePreview({ version: 1, kind: 'rich', title: '结构', actions: [],
+    blocks: [{ id: 't', type: 'tree', items, ...extra }] });
+  const levels = card => card.blocks[0].items.map(item => item.level);
+  const card = tree([option('公司', { level: 0, note: '总部' }), option('研发', { level: 1, badge: '12 人' }), option('前端', { level: 2 }), option('市场', { level: 1 })]);
+  assert.deepEqual(levels(card), [0, 1, 2, 1]);
+  assert.equal(card.blocks[0].items[0].note, '总部');
+  assert.equal(card.blocks[0].items[1].badge, '12 人');
+  assert.deepEqual(normalizePreview(card), card);
+  // Weak models start at 1 or skip a level; the only possible parent is still the nearest shallower entry above.
+  assert.deepEqual(levels(tree([option('a', { level: 1 }), option('b', { level: 3 }), option('c', { level: 3 }), option('d', { level: 2 }), option('e', { level: 1 })])), [0, 1, 1, 1, 0]);
+  assert.deepEqual(levels(tree([option('a'), option('b', { level: 1 })])), [0, 1], 'a missing level is the root');
+  for (const level of [-1, 1.5, '1', null, 9]) assert.equal(tree([option('a', { level: 0 }), option('b', { level })]), null);
+  assert.ok(tree(Array.from({ length: 60 }, (_, index) => option(`n${index}`, { level: Math.min(index, 1) }))));
+  assert.equal(tree(Array.from({ length: 61 }, () => option('n', { level: 0 }))), null);
+  assert.equal(tree([]), null);
+  assert.equal(tree([option('a', { level: 0, onclick: 'steal()' })]).blocks[0].items[0].onclick, undefined);
+});
+
+test('the tool description steers models to data, not hand-written CSS', () => {
+  let tool;
+  apply({ tools: { register: item => { tool = item; } } });
+  const { description, parameters: { properties } } = tool;
+  assert.ok(description.indexOf('blocks') < description.indexOf('html'), 'ready-made blocks come before html');
+  assert.match(description, /do not (plan|design)/i);
+  assert.ok(properties.blocks.items.properties.type.enum.includes('tree'));
+  assert.doesNotMatch(properties.html.description, /bespoke/);
+  // This text is sent with every request of the session, so it must not creep up.
+  assert.ok(JSON.stringify({ description, parameters: tool.parameters }).length < 7700);
+});
+
+test('a refused card says which part is wrong, so the model fixes one value instead of starting over', async () => {
+  let tool;
+  apply({ tools: { register: item => { tool = item; } } });
+  const refused = (change, pattern) => assert.rejects(tool.execute({ ...blockCard, ...change }), pattern);
+  await refused({ blocks: [blockCard.blocks[0], { id: 'bars', type: 'progress', items: [option('a', { percent: 101 })] }] }, /blocks\[1\].*bars.*progress/);
+  await refused({ charts: [{ id: 'c', type: 'bar', title: 'x', labels: ['a', 'b'], series: [{ name: 's', values: [1] }] }] }, /charts\[0\].*one finite number per label/);
+  await refused({ fields: [{ id: 'plan', label: '方案', type: 'choice' }] }, /fields\[0\]/);
+  await refused({ title: '' }, /title/);
+  await refused({ actions: [first, first] }, /actions/);
+  await assert.rejects(tool.execute({ ...choices, blocks: blockCard.blocks.slice(0, 1) }), /kind "rich"/);
+  await assert.rejects(tool.execute({ version: 1, kind: 'rich', title: 'x', actions: [], blocks: [null] }), /blocks\[0\]/);
+});
+
+test('a card drawn from data always gets its buttons, while html alone keeps the ones its author placed', () => {
+  const placed = extra => frameDocument(normalizePreview({ version: 1, kind: 'rich', title: 'x', actions: [first], ...extra }), 'abcdef', true, 'Empty', 'zh')
+    .match(/"autoActions":(true|false)/)?.[1];
+  assert.equal(placed({ blocks: [{ id: 't', type: 'tree', items: [option('a')] }] }), 'true');
+  assert.equal(placed({ charts: charted.charts }), 'true');
+  assert.equal(placed({ fields: blockCard.fields }), 'true');
+  assert.equal(placed({ html: '<p>x</p>' }), 'false');
+});
+
 test('block text reaches the frame only as escaped data', () => {
   const document = frameDocument(normalizePreview({ ...blockCard,
     blocks: [{ id: 'tip', type: 'callout', text: '</script><img src=x onerror=alert(1)>' }] }), 'abcdef', true, 'Empty', 'zh');

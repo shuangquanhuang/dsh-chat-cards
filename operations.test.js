@@ -88,6 +88,8 @@ test('only operations from the configuration reach a card, with their command fi
   await assert.rejects(host.tool.execute({ ...card, actions: [{ ...card.actions[0], operation: 'rm' }] }), /rm/);
   await assert.rejects(host.tool.execute({ ...card, actions: [{ ...card.actions[0], operation: { id: 'deploy', label: 'x', command: ['rm'], params: [], values: {} } }] }));
   await assert.rejects(host.tool.execute({ ...card, fields: [card.fields[0]] }), 'every parameter needs a field or a fixed value');
+  await assert.rejects(host.tool.execute({ ...card, fields: [card.fields[0]] }), /actions/);
+  await assert.rejects(host.tool.execute({ ...card, blocks: [{ id: 't', type: 'tree', items: [] }] }), /blocks\[0\] "t" "tree"/, 'a valid operation is not blamed for a bad block');
   const fixed = await host.tool.execute({ ...card, fields: undefined, kind: 'choices',
     actions: [{ ...card.actions[0], params: [{ id: 'region', value: 'bj' }, { id: 'tag', value: 'v2' }] }, { id: 'no', label: '不', message: '不' }] });
   assert.deepEqual(buildCommand(fixed.actions[0].operation, 'run', {}), ['./deploy', '--region=bj', 'v2']);
