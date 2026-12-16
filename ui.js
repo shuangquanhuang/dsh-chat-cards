@@ -14,6 +14,8 @@ window.__ModuleLoader__.load({
         dismiss: 'Not needed', restore: 'Restore', dismissed: 'Marked as not needed.',
         superseded: 'Replaced by a newer version of this card.', commandFailed: 'Couldn’t record this. Try again.',
         runOperation: 'Run this command', cancelOperation: 'Stop', undoOperation: 'Undo', checkOperation: 'Check status',
+        'lost.limit': 'The model hit its output limit before the card was ready. Ask it to try again with the built-in blocks. If this keeps happening, set a larger maxTokens for this model in the DSH configuration, or lower its reasoning effort.',
+        'lost.thinking': 'The model used its whole output limit before the card was ready. Lower its reasoning effort or ask for a simpler card, then try again. A larger limit is unlikely to help.',
         writing: 'Preparing an interactive card…', ready: 'Card ready below the reply', rejected: 'The card was rejected',
         missingValues: 'Fill in every parameter first. Text can’t start with “-”.', runs: 'Runs on this computer:',
         'op.running': 'Running…', 'op.succeeded': 'Finished', 'op.failed': 'Failed', 'op.undone': 'Undone', 'op.idle': 'Didn’t run',
@@ -28,6 +30,8 @@ window.__ModuleLoader__.load({
         dismiss: '暂不需要', restore: '恢复', dismissed: '已标记为暂不需要。',
         superseded: '这张卡片已有更新的版本。', commandFailed: '没能记录，请重试。',
         runOperation: '运行这条命令', cancelOperation: '停止', undoOperation: '撤销', checkOperation: '检查状态',
+        'lost.limit': '模型用完了单次输出上限，卡片没来得及生成。可以让它用内置模块重试。如果经常出现，请在 DSH 配置里给这个模型设置更大的 maxTokens，或调低思考强度。',
+        'lost.thinking': '模型用完了单次输出上限，卡片没来得及生成。请调低思考强度，或要求更简单的卡片，然后重试。再提高上限多半没有用。',
         writing: '正在准备交互卡片…', ready: '卡片已就绪，显示在回复下方', rejected: '卡片未通过校验',
         missingValues: '请先填好所有参数，文本不能以“-”开头。', runs: '将在这台电脑上运行：',
         'op.running': '正在运行…', 'op.succeeded': '已完成', 'op.failed': '运行失败', 'op.undone': '已撤销', 'op.idle': '没有运行',
@@ -51,12 +55,13 @@ window.__ModuleLoader__.load({
     function readWindow(snapshot) {
       let view = windowCache.get(snapshot);
       if (!view) {
-        view = { cards: collectPreviews(snapshot.entries), activity: collectActivity(snapshot.entries) };
+        view = { cards: collectPreviews(snapshot.entries), activity: collectActivity(snapshot.entries),
+          lost: collectTruncations(snapshot.entries) };
         windowCache.set(snapshot, view);
       }
       return view;
     }
-    const EMPTY_WINDOW = { cards: new Map(), activity: new Map() };
+    const EMPTY_WINDOW = { cards: new Map(), activity: new Map(), lost: new Map() };
 
     const STATE_KEY = 'dsh-chat-preview:state:v1';
     const STATE_CARDS = 50;
@@ -457,14 +462,19 @@ window.__ModuleLoader__.load({
           );
           const source = binding?.eventSource;
           const closed = turn.status === 'closed';
-          const { cards, activity } = useSyncExternalStore(closed && source
+          const { cards, activity, lost } = useSyncExternalStore(closed && source
             ? listener => source.subscribe(listener)
             : subscribeNone,
             () => closed && source ? readWindow(source.getSnapshot()) : EMPTY_WINDOW);
           // Tail seq can be the final assistant message. The turn identity is the grouping key.
           if (!binding || !Number.isInteger(seq) || !closed) return null;
           const identity = bindingKey(binding);
-          return (cards.get(turn.turn) ?? EMPTY).map(({ seq: cardSeq, preview, superseded = false }) => h(PreviewCard, {
+          const shown = cards.get(turn.turn) ?? EMPTY;
+          if (!shown.length && lost.has(turn.turn)) {
+            return h('div', { role: 'note', style: { marginTop: 8, fontSize: '0.875em', color: 'var(--dsw-alias-label-secondary)' } },
+              t(`lost.${lost.get(turn.turn)}`));
+          }
+          return shown.map(({ seq: cardSeq, preview, superseded = false }) => h(PreviewCard, {
             key: `${sessionId}:${identity}:${cardSeq}`, preview, binding, writable, access, cardSeq, t,
             superseded, commandAccess, commandable, activity: activity.get(cardSeq),
           }));

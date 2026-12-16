@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { apply } from './index.js';
 import {
   CHANNEL, TOOL_NAME, normalizePreview, collectPreviews, readFrameAction, readFrameHeight, readFrameState, composeMessage,
-  collectActivity, requestIdFor, displayCommand,
+  collectActivity, collectTruncations, requestIdFor, displayCommand,
 } from './protocol.js';
 import { frameDocument } from './frame.js';
 
@@ -1537,4 +1537,41 @@ test('while the model is still writing, a text-only outline appears and nothing 
   assert.ok(root().includes('部署') && root().includes(ui.t('ready')));
   show('result', { title: '部署' }, { isError: true, content: textParts('Invalid preview.') });
   assert.ok(root().includes(ui.t('rejected')) && root().includes('Invalid preview.'));
+});
+
+const answer = (seq, content, { turn = 1, outputTokens = 4096 } = {}) =>
+  makeEvent(seq, 'assistant/message', { turn, step: 1, message: { role: 'assistant', content }, usage: { outputTokens } });
+const turnEnd = (seq, kind = 'max-tokens', turn = 1) => makeEvent(seq, 'turn/end', { turn, reason: { kind } });
+const thinking = text => ({ type: 'reasoning', text });
+
+test('only a truncated turn that was working on a card counts as a lost card', () => {
+  const lost = (...entries) => collectTruncations(entries).get(1);
+  assert.equal(lost(answer(1, [thinking('I will call show_chat_preview')]), turnEnd(2)), 'limit');
+  assert.equal(lost(answer(1, [thinking('卡片用 <div class="node">，CSS 画连线')]), turnEnd(2)), 'limit', 'a card drafted without naming the tool');
+  assert.equal(lost(answer(1, [{ type: 'tool-call', name: TOOL_NAME, arguments: '{"ver' }]), turnEnd(2)), 'limit');
+  assert.equal(lost(makeEvent(1, 'tool/call', { turn: 1, callId: 'a', name: TOOL_NAME }), answer(2, []), turnEnd(3)), 'limit');
+  assert.equal(lost(answer(1, [thinking(TOOL_NAME)], { outputTokens: 32768 }), turnEnd(2)), 'thinking', 'a higher limit would not have helped');
+  assert.equal(lost(answer(1, [thinking(TOOL_NAME)]), turnEnd(2, 'completed')), undefined);
+  assert.equal(lost(answer(1, [thinking('refactor the CSS of the page')]), turnEnd(2)), undefined, 'ordinary CSS work is not about a card');
+  assert.equal(lost(answer(1, [thinking('compare credit card fees')]), turnEnd(2)), undefined);
+  assert.equal(lost(answer(1, [thinking(TOOL_NAME)], { turn: 2 }), turnEnd(2)), undefined, 'another turn');
+  assert.equal(lost(null, { type: 'event' }, makeEvent(1, 'assistant/message', { turn: 1, message: { content: [null, 7] } }),
+    answer(2, [thinking(TOOL_NAME)]), makeEvent(3, 'turn/end', null), turnEnd(4)), 'limit', 'malformed entries are skipped');
+  assert.equal(collectTruncations(undefined).size, 0);
+});
+
+test('a lost card explains itself below the closed turn, and a shown card needs no explanation', () => {
+  const cut = [answer(3, [thinking(TOOL_NAME)]), turnEnd(4)];
+  const text = ui => ui.runtime.nodes().filter(node => node.kind === 'host' && node.props.role === 'note').map(node => ui.runtime.textOf(node)).join();
+  const ui = mountPlugin({ entries: cut, turn: { turn: 1, status: 'open' } });
+  assert.equal(text(ui), '');
+  ui.runtime.updateProps({ turn: { turn: 1, status: 'closed' } });
+  ui.runtime.flush();
+  assert.equal(text(ui), ui.t('lost.limit'));
+  assert.equal(ui.runtime.nodes().some(node => node.kind === 'host' && node.type === 'button'), false);
+  assert.equal(text(mountPlugin({ entries: [answer(3, [thinking(TOOL_NAME)], { outputTokens: 128000 }), turnEnd(4)] })), ui.t('lost.thinking'));
+  const shown = mountPlugin({ entries: [...nativeCardEntries(choices), ...cut] });
+  assert.equal(text(shown), '');
+  assert.ok(shown.card(choices.title));
+  for (const key of ['lost.limit', 'lost.thinking']) assert.ok(ui.locales[0].zh[key] && ui.locales[0].en[key]);
 });

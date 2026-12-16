@@ -16,6 +16,8 @@ const OPERATION_PHASES = {
 const REQUEST_PREFIX = 'dsh-chat-preview';
 const HTML_LIMIT = 16000;
 const RICH_HTML_LIMIT = 64000;
+/** Output tokens that are plenty for any card, so running out means the model thought too long. */
+const AMPLE_OUTPUT = 32768;
 const PREVIEW_TEXT_LIMIT = 400000;
 const RICH_HEIGHT_MIN = 160;
 const RICH_HEIGHT_MAX = 1200;
@@ -506,6 +508,35 @@ function collectActivity(entries) {
   return cards;
 }
 
+/**
+ * Turns the output limit cut while the model worked on a card, with the likely remedy: raise a small limit, or
+ * think less when plenty was already spent. Weak models often draft the markup without ever naming the tool.
+ */
+function collectTruncations(entries) {
+  const turns = new Map();
+  const lost = new Map();
+  if (!Array.isArray(entries)) return lost;
+  for (const entry of entries) {
+    try {
+      if (entry?.type !== 'event') continue;
+      const { type, data } = entry.event;
+      if (type !== 'tool/call' && type !== 'assistant/message' && type !== 'turn/end') continue;
+      const turn = turns.get(data.turn) ?? { card: false, tokens: 0 };
+      turns.set(data.turn, turn);
+      if (type === 'tool/call') turn.card ||= data.name === TOOL_NAME;
+      else if (type === 'assistant/message') {
+        turn.tokens = data.usage?.outputTokens;
+        turn.card ||= data.message.content.some(part => part && (part.name === TOOL_NAME || (part.type === 'reasoning'
+          && typeof part.text === 'string' && (part.text.includes(TOOL_NAME)
+            || (/<(?:div|style|span|ul)\b/i.test(part.text) && /卡片|预览|\bpreview\b|\bcards?\b/i.test(part.text))))));
+      } else if (data.reason?.kind === 'max-tokens' && turn.card) lost.set(data.turn, turn.tokens >= AMPLE_OUTPUT ? 'thinking' : 'limit');
+    } catch {
+      continue;
+    }
+  }
+  return lost;
+}
+
 /** Data of a message from the bound opaque frame carrying exactly the expected keys. */
 function frameData(event, frame, token, keys) {
   if (!frame || event.source !== frame || event.origin !== 'null') return undefined;
@@ -565,4 +596,4 @@ function composeMessage(action, fields, unset) {
   return `${action.message}\n\n${lines.join('\n')}`;
 }
 
-export { TOOL_NAME, CHANNEL, EMPTY, HTML_LIMIT, RICH_HTML_LIMIT, RICH_HEIGHT_MIN, RICH_HEIGHT_MAX, TEXT_VALUE_LIMIT, STATE_LIMIT, THEMES, COMMAND, NOT_RUN, FAILED, NOTHING_RUNNING, OPERATION_PHASES, normalizePreview, normalizeOperation, buildCommand, quoteCommand, displayCommand, collectPreviews, collectActivity, requestIdFor, parseCardCommand, readFrameAction, readFrameHeight, readFrameState, composeMessage };
+export { TOOL_NAME, CHANNEL, EMPTY, HTML_LIMIT, RICH_HTML_LIMIT, RICH_HEIGHT_MIN, RICH_HEIGHT_MAX, TEXT_VALUE_LIMIT, STATE_LIMIT, THEMES, COMMAND, NOT_RUN, FAILED, NOTHING_RUNNING, OPERATION_PHASES, normalizePreview, normalizeOperation, buildCommand, quoteCommand, displayCommand, collectPreviews, collectActivity, collectTruncations, requestIdFor, parseCardCommand, readFrameAction, readFrameHeight, readFrameState, composeMessage };
