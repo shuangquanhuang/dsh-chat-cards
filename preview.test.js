@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { apply } from './index.js';
-import { CHANNEL, TOOL_NAME, normalizePreview, collectPreviews, readFrameAction } from './protocol.js';
+import { CHANNEL, TOOL_NAME, normalizePreview, collectPreviews, readFrameAction, readFrameHeight } from './protocol.js';
 import { frameDocument } from './frame.js';
 
 const first = { id: 'summary', label: '摘要', message: '请给摘要' };
@@ -873,4 +873,151 @@ test('failed sends can be retried while other actions stay independent', async (
   assert.equal(ui.button(card(), 'Beta').props.disabled, true);
   assert.equal(ui.button(card(), 'Alpha').props.disabled, true);
   assert.equal(ui.host.promptCalls.length, 4);
+});
+
+test('rich previews have their own validation limit while html stays allowlisted', async () => {
+  const rich = {
+    version: 1, kind: 'rich', title: '富卡片',
+    html: '<style>.panel{color:tomato}</style><p class="panel">Hello</p>',
+    actions: [],
+  };
+  let tool;
+  apply({ tools: { register: registered => { tool = registered; } } });
+  assert.deepEqual(await tool.execute(rich), rich);
+  assert.deepEqual(tool.parameters.properties.kind.enum, ['choices', 'html', 'rich']);
+  assert.ok(normalizePreview({ ...rich, html: 'x'.repeat(64000) }));
+  assert.equal(normalizePreview({ ...rich, html: 'x'.repeat(64001) }), null);
+  assert.equal(normalizePreview({ ...rich, html: '   ' }), null);
+  assert.equal(normalizePreview({ ...rich, html: 42 }), null);
+  assert.equal(normalizePreview({ ...rich, kind: 'unknown' }), null);
+  assert.ok(normalizePreview({ ...rich, actions: [first, second] }).actions.length === 2);
+  assert.equal(normalizePreview({ ...rich, html: 'x'.repeat(16001), kind: 'html' }), null);
+  const entries = nativeCardEntries({ ...rich, html: 'x'.repeat(64000) });
+  assert.equal(collectPreviews(entries).get(1)?.[0]?.preview.kind, 'rich');
+});
+
+test('rich frames keep author CSS in the sanitized payload and allow only the trusted script', () => {
+  const rich = {
+    version: 1, kind: 'rich', title: 'Rich 卡', actions: [first],
+    html: '<style>.panel{color:tomato}</style><p class="panel" style="font-weight:700">Hello</p>'
+      + '<button data-action="summary">摘要</button><script>ignored()</script>',
+  };
+  const document = frameDocument(rich, 'abcdef', true, 'Empty preview', 'zh');
+  assert.equal(document.match(/<script/g)?.length, 1);
+  assert.equal(document.match(/<\/script>/g)?.length, 1);
+  assert.ok(document.includes('\\u003cscript>ignored()\\u003c/script>'));
+  assert.ok(!document.includes('<script>ignored()'));
+  assert.ok(document.includes('\\u003cstyle>.panel{color:tomato}\\u003c/style>'));
+  assert.ok(document.includes("default-src 'none'; script-src 'nonce-abcdef'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; base-uri 'none'; form-action 'none'"));
+  assert.ok(!document.includes("script-src 'unsafe-inline'"));
+  assert.ok(document.includes('style summary table'), 'style must stay in the rich tag allowlist');
+  assert.ok(!document.includes("'unsafe-eval'"));
+  assert.ok(document.includes('ResizeObserver'));
+  assert.ok(document.includes('body.scrollHeight'));
+  assert.ok(document.includes('"writable":true'));
+  assert.ok(!document.includes(first.message));
+});
+
+test('frame height messages are validated and clamped', () => {
+  const frame = {};
+  const event = { source: frame, origin: 'null', data: { channel: CHANNEL, token: 'nonce', height: 512 } };
+  const read = candidate => readFrameHeight(candidate, frame, 'nonce');
+  assert.equal(read(event), 512);
+  assert.equal(read({ ...event, data: { ...event.data, height: 512.6 } }), 513);
+  assert.equal(read({ ...event, data: { ...event.data, height: 12 } }), 160);
+  assert.equal(read({ ...event, data: { ...event.data, height: 5000 } }), 1200);
+  assert.equal(read({ ...event, source: {} }), undefined);
+  assert.equal(read({ ...event, origin: 'https://example.org' }), undefined);
+  assert.equal(read({ ...event, data: { ...event.data, token: 'other' } }), undefined);
+  assert.equal(read({ ...event, data: { ...event.data, extra: true } }), undefined);
+  assert.equal(read({ ...event, data: { channel: CHANNEL, token: 'nonce', height: '500' } }), undefined);
+  assert.equal(read({ ...event, data: { channel: CHANNEL, token: 'nonce', height: Infinity } }), undefined);
+  assert.equal(read({ ...event, data: { channel: CHANNEL, token: 'nonce', action: first.id } }), undefined);
+  assert.equal(read({ ...event, data: null }), undefined);
+  assert.equal(readFrameAction(event, frame, 'nonce', choices.actions), undefined);
+});
+
+test('rich previews render immediately, auto-size from validated frame messages, and keep permission-bound actions', async () => {
+  const richPreview = {
+    version: 1, kind: 'rich', title: 'Rich 卡',
+    html: '<style>.panel{color:tomato}</style><label for="view">切换</label>'
+      + '<input id="view" type="checkbox"><div class="panel">富内容</div>'
+      + '<button data-action="summary">摘要</button><script>ignored()</script>',
+    actions: [first, second],
+  };
+  const ui = mountPlugin({ entries: nativeCardEntries(richPreview) });
+  const card = () => ui.card('Rich 卡');
+  assert.ok(card());
+  assert.ok(ui.iframe(card()), 'rich iframe renders without a toggle click');
+  assert.equal(ui.button(card(), ui.t('open')), undefined);
+  assert.equal(ui.button(card(), ui.t('close')), undefined);
+  assert.equal(ui.button(card(), first.label), undefined);
+  assert.equal(ui.iframe(card()).props.sandbox, 'allow-scripts');
+  assert.equal(ui.iframe(card()).props.referrerPolicy, 'no-referrer');
+  assert.equal(ui.iframe(card()).props.style.height, 360);
+  const document = ui.iframe(card()).props.srcDoc;
+  assert.ok(document.includes("default-src 'none'; script-src 'nonce-"));
+  assert.ok(document.includes("style-src 'unsafe-inline'"));
+  assert.ok(document.includes('\\u003cstyle>.panel{color:tomato}\\u003c/style>'));
+  assert.ok(document.includes('\\u003cscript>ignored()\\u003c/script>'));
+  assert.equal(document.match(/<script/g)?.length, 1);
+  assert.ok(!document.includes(first.message));
+  assert.equal(ui.loaded.messageListenerCount(), 1);
+
+  const tokenOf = () => ui.iframe(card()).props.srcDoc.match(/"token":"([0-9a-f]+)"/)[1];
+  let token = tokenOf();
+  const frame = () => ui.iframe(card()).dom.contentWindow;
+  const message = data => ui.loaded.dispatchMessage({ source: frame(), origin: 'null', data });
+  const resize = height => ({ channel: CHANNEL, token, height });
+
+  message(resize(777));
+  ui.runtime.flush();
+  assert.equal(ui.iframe(card()).props.style.height, 777);
+  message({ ...resize(900), extra: true });
+  message({ ...resize(900), token: 'wrong' });
+  ui.loaded.dispatchMessage({ source: {}, origin: 'null', data: resize(700) });
+  ui.loaded.dispatchMessage({ source: frame(), origin: 'https://example.org', data: resize(700) });
+  ui.runtime.flush();
+  assert.equal(ui.iframe(card()).props.style.height, 777);
+  message(resize(5000));
+  ui.runtime.flush();
+  assert.equal(ui.iframe(card()).props.style.height, 1200);
+  message(resize(2));
+  ui.runtime.flush();
+  assert.equal(ui.iframe(card()).props.style.height, 160);
+
+  message({ channel: CHANNEL, token, action: first.id });
+  ui.runtime.flush();
+  assert.ok(ui.button(card(), ui.t('confirm')));
+  assert.ok(ui.runtime.textOf(card()).includes(first.message));
+  ui.host.access.set(false);
+  ui.runtime.flush();
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+  assert.equal(ui.status(card()), ui.t('readOnly'));
+  assert.ok(ui.iframe(card()).props.srcDoc.includes('"writable":false'));
+  assert.notEqual(tokenOf(), token);
+  token = tokenOf();
+  message({ channel: CHANNEL, token, action: first.id });
+  ui.runtime.flush();
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+  ui.host.access.set(true);
+  ui.runtime.flush();
+  assert.equal(ui.status(card()), '');
+  assert.ok(!ui.runtime.textOf(card()).includes(first.message));
+  assert.notEqual(tokenOf(), token);
+  token = tokenOf();
+  message({ channel: CHANNEL, token: 'old', action: first.id });
+  ui.runtime.flush();
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+  message({ channel: CHANNEL, token, action: first.id });
+  ui.runtime.flush();
+  const confirm = ui.button(card(), ui.t('confirm'));
+  assert.ok(confirm);
+  assert.equal(ui.runtime.click(confirm), true);
+  await ui.settle();
+  assert.equal(ui.host.promptCalls.length, 1);
+  assert.equal(ui.host.promptCalls[0].content[0].text, first.message);
+  assert.equal(ui.host.promptCalls[0].mode, 'queue');
+  assert.equal(ui.status(card()), `${ui.t('queued')} · ${first.label}`);
+  assert.equal(ui.iframe(card()).props.style.height, 160);
 });

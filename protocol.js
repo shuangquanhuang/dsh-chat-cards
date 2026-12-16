@@ -1,6 +1,11 @@
 const TOOL_NAME = 'show_chat_preview';
 const CHANNEL = 'dsh-chat-preview/v1';
 const EMPTY = Object.freeze([]);
+const HTML_LIMIT = 16000;
+const RICH_HTML_LIMIT = 64000;
+const PREVIEW_TEXT_LIMIT = 400000;
+const RICH_HEIGHT_MIN = 160;
+const RICH_HEIGHT_MAX = 1200;
 
 function boundedText(value, max) {
   return typeof value === 'string' && value.length <= max && value.trim() !== '';
@@ -8,10 +13,11 @@ function boundedText(value, max) {
 
 function normalizePreview(value) {
   if (!value || value.version !== 1 || !boundedText(value.title, 160)) return null;
-  if (value.kind !== 'choices' && value.kind !== 'html') return null;
+  if (value.kind !== 'choices' && value.kind !== 'html' && value.kind !== 'rich') return null;
   if (!Array.isArray(value.actions) || value.actions.length > 5) return null;
   if (value.kind === 'choices' && value.actions.length < 2) return null;
-  if (value.kind === 'html' && !boundedText(value.html, 16000)) return null;
+  if (value.kind === 'html' && !boundedText(value.html, HTML_LIMIT)) return null;
+  if (value.kind === 'rich' && !boundedText(value.html, RICH_HTML_LIMIT)) return null;
   const actions = [];
   const ids = new Set();
   for (const action of value.actions) {
@@ -23,7 +29,7 @@ function normalizePreview(value) {
   if (new Set(actions.map(action => action.label)).size !== actions.length) return null;
   return {
     version: 1, kind: value.kind, title: value.title.trim(), actions,
-    ...(value.kind === 'html' ? { html: value.html } : {}),
+    ...(value.kind === 'html' || value.kind === 'rich' ? { html: value.html } : {}),
   };
 }
 
@@ -71,7 +77,7 @@ function collectPreviews(entries) {
           break;
         }
       }
-      if (typeof text !== 'string' || text.length > 100000) continue;
+      if (typeof text !== 'string' || text.length > PREVIEW_TEXT_LIMIT) continue;
       let preview;
       try {
         preview = normalizePreview(JSON.parse(text));
@@ -98,4 +104,13 @@ function readFrameAction(event, frame, token, actions) {
   return actions.find(action => action.id === data.action);
 }
 
-export { TOOL_NAME, CHANNEL, EMPTY, normalizePreview, collectPreviews, readFrameAction };
+function readFrameHeight(event, frame, token) {
+  if (!frame || event.source !== frame || event.origin !== 'null') return undefined;
+  const { data } = event;
+  if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length !== 3
+    || data.channel !== CHANNEL || data.token !== token
+    || typeof data.height !== 'number' || !Number.isFinite(data.height)) return undefined;
+  return Math.min(RICH_HEIGHT_MAX, Math.max(RICH_HEIGHT_MIN, Math.round(data.height)));
+}
+
+export { TOOL_NAME, CHANNEL, EMPTY, HTML_LIMIT, RICH_HTML_LIMIT, RICH_HEIGHT_MIN, RICH_HEIGHT_MAX, normalizePreview, collectPreviews, readFrameAction, readFrameHeight };

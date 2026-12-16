@@ -39,7 +39,7 @@ window.__ModuleLoader__.load({
       return h('button', { type: 'button', style: buttonStyle, onClick, disabled, ...options }, label);
     }
 
-    function HtmlFrame({ preview, writable, access, onAction, t, language }) {
+    function HtmlFrame({ preview, writable, access, onAction, onResize, t, language, height }) {
       const iframe = useRef(null);
       const tokenRef = useRef(null);
       const tokenWritable = useRef(null);
@@ -54,15 +54,18 @@ window.__ModuleLoader__.load({
         [preview, token, writable, emptyLabel, language]);
       useEffect(() => {
         function receive(event) {
-          const action = readFrameAction(event, iframe.current?.contentWindow, token, preview.actions);
+          const frame = iframe.current?.contentWindow;
+          const action = readFrameAction(event, frame, token, preview.actions);
           if (action && access.getSnapshot() === true) onAction(action);
+          const nextHeight = readFrameHeight(event, frame, token);
+          if (nextHeight !== undefined) onResize?.(nextHeight);
         }
         window.addEventListener('message', receive);
         return () => window.removeEventListener('message', receive);
-      }, [token, preview, access, onAction]);
+      }, [token, preview, access, onAction, onResize]);
       return h('iframe', {
         title: preview.title, ref: iframe, sandbox: 'allow-scripts', referrerPolicy: 'no-referrer', srcDoc,
-        style: { display: 'block', width: '100%', height: 240, border: 0, marginTop: 8 },
+        style: { display: 'block', width: '100%', height: preview.kind === 'rich' ? height : 240, border: 0, marginTop: 8 },
       });
     }
 
@@ -141,7 +144,8 @@ window.__ModuleLoader__.load({
           const pendingRef = useRef(null);
           const store = storeFor(binding, cardSeq);
           const states = useSyncExternalStore(store.subscribe, store.getSnapshot);
-          const [open, setOpen] = useState(false);
+          const [open, setOpen] = useState(preview.kind === 'rich');
+          const [frameHeight, setFrameHeight] = useState(360);
           const [pending, setPending] = useState(null);
           const [lastActionId, setLastActionId] = useState(null);
           function updatePending(next) {
@@ -191,6 +195,7 @@ window.__ModuleLoader__.load({
             : lastState === 'sending' ? t('sending')
             : lastState === 'failed' ? t('failed') : '';
           const isHtml = preview.kind === 'html';
+          const isRich = preview.kind === 'rich';
           function toggle() {
             updatePending(null);
             setOpen(!open);
@@ -209,7 +214,7 @@ window.__ModuleLoader__.load({
             style: { marginBlock: 8, padding: 12, borderRadius: 10, overflowWrap: 'anywhere',
               border: '1px solid var(--dsw-alias-border-l2)', color: 'var(--dsw-alias-label-primary)' },
           }, h('div', { id: heading, style: { fontWeight: 600 } }, preview.title),
-          h('div', { style: rowStyle }, isHtml
+          !isRich && h('div', { style: rowStyle }, isHtml
             ? button(t(open ? 'close' : 'open'), toggle, false, { ref: openControl, 'aria-expanded': open, 'aria-controls': frameRegion })
             : preview.actions.map(action => {
               const state = states.get(action.id);
@@ -219,8 +224,8 @@ window.__ModuleLoader__.load({
                 else selectAction(action, event.currentTarget);
               }, disabled, { key: action.id, 'aria-disabled': disabled });
             })),
-          isHtml && h('div', { id: frameRegion, hidden: !open }, open && h(HtmlFrame, { preview, writable, t,
-            access,
+          (isHtml || isRich) && h('div', { id: frameRegion, hidden: isHtml && !open }, (isRich || open) && h(HtmlFrame, { preview, writable, t,
+            access, height: frameHeight, onResize: isRich ? setFrameHeight : undefined,
             language: t('open') === dictionaries.zh.open ? 'zh' : 'en',
             onAction: selectAction })),
           pending && writable && h('div', null,
