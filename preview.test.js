@@ -1422,10 +1422,14 @@ test('the form is frozen while it is confirmed and after it was sent, and opens 
   const state = (locked, ...done) => JSON.stringify({ locked, done });
   assert.equal(lock(), state(false));
   send({ action: first.id, values: decisionValues });
-  assert.equal(lock(), state(true), 'the form matches the text being confirmed');
-  ui.runtime.click(ui.button(card(), ui.t('cancel')));
+  assert.equal(lock(), state(true, first.id, second.id), 'the form matches the text being confirmed, and the confirmation has the only live button');
+  const text = ui.runtime.textOf(card());
+  assert.ok(text.includes(ui.t('review')) && text.includes(ui.t('notSent')), 'the card says nothing was sent yet');
+  assert.ok(ui.button(card(), ui.t('edit')), 'a form goes back to editing');
+  ui.runtime.click(ui.button(card(), ui.t('edit')));
   await ui.settle();
   assert.equal(lock(), state(false));
+  assert.ok(!ui.runtime.textOf(card()).includes(ui.t('notSent')));
   send({ action: first.id, values: decisionValues });
   ui.runtime.click(ui.button(card(), ui.t('confirm')));
   await ui.settle();

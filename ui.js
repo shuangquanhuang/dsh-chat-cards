@@ -6,7 +6,8 @@ window.__ModuleLoader__.load({
     const name = 'dsh-chat-cards';
     const dictionaries = {
       en: {
-        open: 'Open HTML preview', close: 'Close preview', confirm: 'Send this message', cancel: 'Cancel',
+        open: 'Open HTML preview', close: 'Close preview', confirm: 'Confirm and send', cancel: 'Cancel', edit: 'Back to editing',
+        review: 'Check before sending', notSent: 'Not sent yet', reviewRun: 'Check before running', notRun: 'Not run yet',
         readOnly: 'This session is read-only.', sending: 'Sending…', queued: 'Queued',
         failed: 'Couldn’t send. Try again.', empty: 'The preview contains no supported content.', unset: '(not set)',
         processing: 'Sent, waiting for the reply', done: 'Sent, the reply is in the conversation',
@@ -22,7 +23,8 @@ window.__ModuleLoader__.load({
         'op.unconfirmed': 'Result unconfirmed. Check the real state before running it again.',
       },
       zh: {
-        open: '打开 HTML 预览', close: '关闭预览', confirm: '发送这条消息', cancel: '取消',
+        open: '打开 HTML 预览', close: '关闭预览', confirm: '确认发送', cancel: '取消', edit: '返回修改',
+        review: '确认要发送的内容', notSent: '尚未发送', reviewRun: '确认要运行的操作', notRun: '尚未运行',
         readOnly: '当前会话为只读。', sending: '正在发送…', queued: '已加入发送队列',
         failed: '发送失败，请重试。', empty: '预览中没有可显示的内容。', unset: '（未填写）',
         processing: '已发送，正在等待回复', done: '已发送，回复见对话',
@@ -40,14 +42,15 @@ window.__ModuleLoader__.load({
     };
     const buttonStyle = {
       font: 'inherit', color: 'inherit', border: '1px solid var(--dsw-alias-border-l2)',
-      background: 'var(--dsw-alias-bg-module-platform)', borderRadius: 8,
-      minHeight: 32, padding: '4px 10px', maxWidth: '100%', overflowWrap: 'anywhere',
+      background: 'var(--dsw-alias-bg-module-platform)', borderRadius: 10, cursor: 'pointer',
+      minHeight: 34, padding: '5px 14px', maxWidth: '100%', overflowWrap: 'anywhere',
     };
     const quietButtonStyle = { ...buttonStyle, border: 0, background: 'none', color: 'var(--dsw-alias-label-secondary)', fontSize: '0.875em' };
     const codeStyle = {
       margin: '8px 0', padding: 8, borderRadius: 8, maxHeight: 220, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
       unicodeBidi: 'plaintext', fontFamily: 'ui-monospace, monospace', fontSize: '0.875em', background: 'var(--dsw-alias-bg-module-platform)',
     };
+    const messageStyle = { whiteSpace: 'pre-wrap', unicodeBidi: 'plaintext' };
     const rowStyle = { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 };
     const subscribeNone = () => () => {};
     const windowCache = new WeakMap();
@@ -108,7 +111,42 @@ window.__ModuleLoader__.load({
     }
 
     function button(label, onClick, disabled = false, options = {}) {
-      return h('button', { type: 'button', style: buttonStyle, onClick, disabled, ...options }, label);
+      const { style = buttonStyle, ...rest } = options;
+      return h('button', { type: 'button', onClick, disabled, ...rest,
+        style: disabled ? { ...style, opacity: 0.5, cursor: 'not-allowed' } : style }, label);
+    }
+
+    const isDark = () => window.document?.body?.hasAttribute('data-ds-dark-theme') === true;
+    function watchScheme(listener) {
+      if (typeof window.MutationObserver !== 'function' || !window.document?.body) return () => {};
+      const observer = new window.MutationObserver(listener);
+      observer.observe(window.document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] });
+      return () => observer.disconnect();
+    }
+    /** The card's accent with a solid text color for it. Wallpapers may make host backgrounds see-through, never these. */
+    function accentOf(theme, dark) {
+      const box = dark ? 'rgba(0, 0, 0, .22)' : 'rgba(255, 255, 255, .8)';
+      if (PALETTES[theme]) return { box, fill: PALETTES[theme][dark ? 1 : 0], text: dark ? '#121212' : '#fff' };
+      return { box, fill: 'var(--dsw-alias-button-info-fill, #3b6fe0)', text: 'var(--dsw-alias-label-on-color, #fff)' };
+    }
+
+    /** The last step before anything leaves the card: exactly what will be sent or run, and one main button. */
+    function Review({ accent, title, badge, describedBy, children, actions }) {
+      const heading = useId();
+      return h('div', { role: 'group', 'aria-labelledby': heading, style: {
+        marginTop: 14, padding: 16, borderRadius: 14, fontSize: 14, lineHeight: 1.6,
+        border: `1px solid color-mix(in srgb, ${accent.fill} 45%, transparent)`,
+        background: `color-mix(in srgb, ${accent.fill} 9%, transparent)`,
+      } },
+      h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 10px' } },
+        h('span', { id: heading, style: { fontSize: 15, fontWeight: 650 } }, title),
+        h('span', { style: { padding: '1px 9px', borderRadius: 999, fontSize: 12, fontWeight: 600,
+          color: accent.text, background: accent.fill } }, badge)),
+      h('div', { id: describedBy, style: {
+        margin: '12px 0 14px', padding: '12px 14px', borderRadius: 10, maxHeight: 360, overflow: 'auto', overflowWrap: 'anywhere',
+        background: accent.box,
+      } }, children),
+      h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 10 } }, actions));
     }
 
     function HtmlFrame({ preview, writable, access, onAction, onResize, t, language, height, stateKey, lock }) {
@@ -262,6 +300,7 @@ window.__ModuleLoader__.load({
         }
 
         function PreviewCard({ preview, binding, writable: permitted, commandable, access, commandAccess, cardSeq, superseded, activity, t }) {
+          const accent = accentOf(preview.theme, useSyncExternalStore(watchScheme, isDark));
           const heading = useId();
           const frameRegion = useId();
           const messageId = useId();
@@ -386,9 +425,14 @@ window.__ModuleLoader__.load({
             return launching === action.id || Boolean(state?.busy) || !OPERATION_PHASES.run.includes(state?.phase ?? 'idle');
           }).map(action => action.id);
           // The form keeps showing what was submitted. Canceling, a failed send or a withdrawn message opens it again.
-          const lock = { locked: superseded || pending !== null || done.length > 0, done };
+          // While one message is being confirmed, the confirmation has the only live button.
+          const lock = { locked: superseded || pending !== null || done.length > 0,
+            done: pending === null ? done : preview.actions.map(action => action.id) };
           const isHtml = preview.kind === 'html';
           const isRich = preview.kind === 'rich';
+          const mainButtonStyle = { ...buttonStyle, border: '1px solid transparent', fontWeight: 600, color: accent.text, background: accent.fill };
+          const tone = notice || recording === 'failed' || ['failed', 'errored', 'stopped'].includes(shownState) ? 'var(--dsw-alias-state-error-primary)'
+            : shownState === 'done' ? 'var(--dsw-alias-state-success-primary)' : shownState ? accent.fill : null;
           function toggle() {
             updatePending(null);
             setOpen(!open);
@@ -404,9 +448,9 @@ window.__ModuleLoader__.load({
 
           return h('section', {
             'aria-labelledby': heading,
-            style: { marginBlock: 8, padding: 12, borderRadius: 10, overflowWrap: 'anywhere',
+            style: { marginBlock: 8, padding: 16, borderRadius: 14, overflowWrap: 'anywhere',
               border: '1px solid var(--dsw-alias-border-l2)', color: 'var(--dsw-alias-label-primary)' },
-          }, h('div', { id: heading, style: { fontWeight: 600 } }, preview.title),
+          }, h('div', { id: heading, style: { fontSize: 15, fontWeight: 650 } }, preview.title),
           !isRich && !dismissed && (isHtml || usable) && h('div', { style: rowStyle }, isHtml
             ? button(t(open ? 'close' : 'open'), toggle, false, { ref: openControl, 'aria-expanded': open, 'aria-controls': frameRegion })
             : preview.actions.map(action => {
@@ -434,27 +478,27 @@ window.__ModuleLoader__.load({
                 ...['check', 'undo'].map(verb => offers(verb)
                   && button(t(`${verb}Operation`), event => selectOperation(action, verb, event.currentTarget), false, { key: verb }))));
           }),
-          pending?.verb && writable && commandable && h('div', null,
-            h('p', { style: { marginBlock: 8, whiteSpace: 'pre-wrap', unicodeBidi: 'plaintext' } }, `${pending.label}: ${pending.message}`),
-            h('div', { id: messageId }, t('runs'), h('pre', { style: codeStyle }, displayCommand(pending.argv))),
-            h('div', { style: rowStyle },
-              button(t('runOperation'), () => launch(pending), false, { ref: confirmation, 'aria-describedby': messageId }),
-              button(t('cancel'), () => updatePending(null)))),
-          pending && !pending.verb && writable && h('div', null,
-            h('p', { id: messageId, style: { marginBlock: 8, whiteSpace: 'pre-wrap', unicodeBidi: 'plaintext' } }, pending.message),
-            h('div', { style: rowStyle },
-              button(t('confirm'), () => attemptSend(pending, true),
-                sendState(pending.id).blocked, {
-                ref: confirmation, 'aria-describedby': messageId, 'aria-disabled': sendState(pending.id).blocked,
-              }),
-              button(t('cancel'), () => updatePending(null), sendState(pending.id).phase === 'sending'))),
+          pending?.verb && writable && commandable && h(Review, { accent, title: t('reviewRun'), badge: t('notRun'), describedBy: messageId,
+            actions: [
+              button(t('runOperation'), () => launch(pending), false, { key: 'run', ref: confirmation, 'aria-describedby': messageId, style: mainButtonStyle }),
+              button(t(preview.fields ? 'edit' : 'cancel'), () => updatePending(null), false, { key: 'cancel' }),
+            ] },
+          h('div', { style: messageStyle }, `${pending.label}: ${pending.message}`),
+          h('div', { style: { marginTop: 10 } }, t('runs')), h('pre', { style: { ...codeStyle, margin: '4px 0 0' } }, displayCommand(pending.argv))),
+          pending && !pending.verb && writable && h(Review, { accent, title: t('review'), badge: t('notSent'), describedBy: messageId,
+            actions: [
+              button(t('confirm'), () => attemptSend(pending, true), sendState(pending.id).blocked, { key: 'send',
+                ref: confirmation, 'aria-describedby': messageId, 'aria-disabled': sendState(pending.id).blocked, style: mainButtonStyle }),
+              button(t(preview.fields ? 'edit' : 'cancel'), () => updatePending(null), sendState(pending.id).phase === 'sending', { key: 'cancel' }),
+            ] }, h('div', { style: messageStyle }, pending.message)),
           permitted && commandable && preview.actions.length > 0 && !superseded && (dismissed || (untouched && !pending))
             && h('div', { style: { ...rowStyle, justifyContent: 'flex-end' } },
               button(t(dismissed ? 'restore' : 'dismiss'), () => decide(dismissed ? 'restore' : 'dismiss'), recording === 'busy',
                 { style: quietButtonStyle })),
-          h('div', { role: 'status', style: { marginTop: status ? 8 : 0,
-            fontSize: '0.875em', color: 'var(--dsw-alias-label-secondary)' } },
-          status));
+          h('div', { role: 'status', style: { display: 'flex', alignItems: 'baseline', gap: 8, marginTop: status ? 10 : 0,
+            fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } },
+          status && tone && h('span', { 'aria-hidden': true, style: { flex: 'none', width: 7, height: 7, borderRadius: 999, background: tone } }),
+          status && h('span', null, status)));
         }
 
         function TurnPreviews({ seq, turn, sessionId, t }) {
