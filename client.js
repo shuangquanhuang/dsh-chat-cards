@@ -34,37 +34,62 @@ function normalizePreview(value) {
 function collectPreviews(entries) {
   const calls = new Map();
   const byTurn = new Map();
+  const seenSeq = new Set();
+  if (!Array.isArray(entries)) return byTurn;
   for (const entry of entries) {
-    if (entry.type !== 'event') continue;
-    const { type, data, seq, surfaceOp } = entry.event;
-    if (type === 'tool/call') {
-      calls.set(data.callId, data);
-      continue;
-    }
-    let content;
-    let turn;
-    if (type === 'tool/result' && surfaceOp === 'append' && data.message?.isError !== true) {
-      const call = calls.get(data.message?.source?.callId);
-      if (call?.name !== TOOL_NAME) continue;
-      turn = data.turn;
-      content = data.message.content;
-    } else if (type === 'tool/ptc-dispatch' && data.name === TOOL_NAME && data.isError === false) {
-      turn = data.turn ?? calls.get(data.rootCallId)?.turn;
-      content = data.content;
-    }
-    if (!Number.isInteger(turn)) continue;
-    const text = content?.find(part => part.type === 'text')?.text;
-    if (typeof text !== 'string' || text.length > 100000) continue;
-    let preview;
     try {
-      preview = normalizePreview(JSON.parse(text));
+      if (!entry || typeof entry !== 'object' || entry.type !== 'event') continue;
+      const event = entry.event;
+      if (!event || typeof event !== 'object') continue;
+      const { type, data, seq, surfaceOp } = event;
+      if (!data || typeof data !== 'object') continue;
+      if (type === 'tool/call') {
+        if (typeof data.callId !== 'string' || data.callId.length === 0) continue;
+        calls.set(data.callId, { name: data.name, turn: data.turn });
+        continue;
+      }
+      let content;
+      let turn;
+      if (type === 'tool/result') {
+        if (surfaceOp !== 'append') continue;
+        const message = data.message;
+        if (!message || typeof message !== 'object' || message.isError === true) continue;
+        const callId = message.source?.callId;
+        if (typeof callId !== 'string') continue;
+        const call = calls.get(callId);
+        if (call?.name !== TOOL_NAME) continue;
+        turn = data.turn;
+        content = message.content;
+      } else if (type === 'tool/ptc-dispatch') {
+        if (data.name !== TOOL_NAME || data.isError !== false) continue;
+        turn = data.turn ?? (typeof data.rootCallId === 'string' ? calls.get(data.rootCallId)?.turn : undefined);
+        content = data.content;
+      } else continue;
+      if (!Number.isInteger(turn)) continue;
+      if (!Number.isSafeInteger(seq) || seq < 0 || seenSeq.has(seq)) continue;
+      if (!Array.isArray(content)) continue;
+      let text;
+      for (const part of content) {
+        if (part && typeof part === 'object' && part.type === 'text') {
+          if (typeof part.text === 'string') text = part.text;
+          break;
+        }
+      }
+      if (typeof text !== 'string' || text.length > 100000) continue;
+      let preview;
+      try {
+        preview = normalizePreview(JSON.parse(text));
+      } catch {
+        continue;
+      }
+      if (!preview) continue;
+      const cards = byTurn.get(turn) ?? [];
+      cards.push({ seq, preview });
+      byTurn.set(turn, cards);
+      seenSeq.add(seq);
     } catch {
       continue;
     }
-    if (!preview) continue;
-    const cards = byTurn.get(turn) ?? [];
-    cards.push({ seq, preview });
-    byTurn.set(turn, cards);
   }
   return byTurn;
 }
@@ -182,21 +207,27 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en') {
       return h('button', { type: 'button', style: buttonStyle, onClick, disabled, ...options }, label);
     }
 
-    function HtmlFrame({ preview, writable, onAction, t, language }) {
+    function HtmlFrame({ preview, writable, access, onAction, t, language }) {
       const iframe = useRef(null);
-          const [token] = useState(() => Array.from(crypto.getRandomValues(new Uint8Array(16)),
-            byte => byte.toString(16).padStart(2, '0')).join(''));
+      const tokenRef = useRef(null);
+      const tokenWritable = useRef(null);
+      if (tokenRef.current === null || tokenWritable.current !== writable) {
+        tokenRef.current = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          byte => byte.toString(16).padStart(2, '0')).join('');
+        tokenWritable.current = writable;
+      }
+      const token = tokenRef.current;
       const emptyLabel = t('empty');
       const srcDoc = useMemo(() => frameDocument(preview, token, writable, emptyLabel, language),
         [preview, token, writable, emptyLabel, language]);
       useEffect(() => {
         function receive(event) {
           const action = readFrameAction(event, iframe.current?.contentWindow, token, preview.actions);
-          if (writable && action) onAction(action);
+          if (action && access.getSnapshot() === true) onAction(action);
         }
         window.addEventListener('message', receive);
         return () => window.removeEventListener('message', receive);
-      }, [token, preview, writable, onAction]);
+      }, [token, preview, access, onAction]);
       return h('iframe', {
         title: preview.title, ref: iframe, sandbox: 'allow-scripts', referrerPolicy: 'no-referrer', srcDoc,
         style: { display: 'block', width: '100%', height: 240, border: 0, marginTop: 8 },
@@ -204,55 +235,141 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en') {
     }
 
     return {
-      inject: ['slots', 'sessions', 'locale'],
+      inject: ['slots', 'sessions', 'locale', 'remoteAccess'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(name, dictionaries), 'HTML preview translations');
+        const bindingIds = new WeakMap();
+        let nextBindingId = 0;
+        const actionStores = new WeakMap();
 
-        function PreviewCard({ preview, binding, writable, t }) {
+        function bindingKey(binding) {
+          let identity = bindingIds.get(binding);
+          if (identity === undefined) {
+            identity = ++nextBindingId;
+            bindingIds.set(binding, identity);
+          }
+          return identity;
+        }
+
+        function createActionStore(binding) {
+          let states = new Map();
+          const listeners = new Set();
+          function set(actionId, next) {
+            if (states.get(actionId) === next) return;
+            states = new Map(states);
+            states.set(actionId, next);
+            for (const listener of [...listeners]) listener();
+          }
+          return {
+            subscribe(listener) {
+              listeners.add(listener);
+              return () => { listeners.delete(listener); };
+            },
+            getSnapshot() { return states; },
+            submit(action) {
+              const current = states.get(action.id);
+              if (current === 'sending' || current === 'queued') return;
+              set(action.id, 'sending');
+              let pending;
+              try {
+                pending = binding.session.prompt([{ type: 'text', text: action.message }], 'queue');
+              } catch {
+                set(action.id, 'failed');
+                return;
+              }
+              Promise.resolve(pending).then(result => {
+                set(action.id, result && result.ok === true ? 'queued' : 'failed');
+              }, () => { set(action.id, 'failed'); });
+            },
+          };
+        }
+
+        function storeFor(binding, cardSeq) {
+          let cards = actionStores.get(binding);
+          if (!cards) {
+            cards = new Map();
+            actionStores.set(binding, cards);
+          }
+          let store = cards.get(cardSeq);
+          if (!store) {
+            store = createActionStore(binding);
+            cards.set(cardSeq, store);
+          }
+          return store;
+        }
+
+        function PreviewCard({ preview, binding, writable, access, cardSeq, t }) {
           const heading = useId();
           const frameRegion = useId();
           const messageId = useId();
           const confirmation = useRef(null);
           const openControl = useRef(null);
           const returnFocus = useRef(null);
-          const sending = useRef(false);
+          const alive = useRef(true);
+          const pendingRef = useRef(null);
+          const store = storeFor(binding, cardSeq);
+          const states = useSyncExternalStore(store.subscribe, store.getSnapshot);
           const [open, setOpen] = useState(false);
           const [pending, setPending] = useState(null);
-          const [status, setStatus] = useState('');
-          const [queued, setQueued] = useState('');
+          const [lastActionId, setLastActionId] = useState(null);
+          function updatePending(next) {
+            pendingRef.current = next;
+            setPending(next);
+          }
           useEffect(() => {
             if (pending) confirmation.current?.focus();
             else returnFocus.current?.focus();
           }, [pending]);
-
-          async function send(action) {
-            if (!writable || sending.current || ctx.sessions.binding(binding.sessionId) !== binding) return;
-            sending.current = true;
-            setStatus('sending');
-            try {
-              const result = await binding.session.prompt([{ type: 'text', text: action.message }], 'queue');
-              if (!result.ok) throw result.error;
-              setQueued(action.label);
-              setPending(null);
-              setStatus('queued');
-            } catch {
-              setStatus('failed');
-            } finally {
-              sending.current = false;
+          useEffect(() => {
+            alive.current = true;
+            function invalidate() {
+              if (access.getSnapshot() !== true && pendingRef.current !== null) {
+                pendingRef.current = null;
+                setPending(null);
+              }
             }
+            invalidate();
+            const unsubscribe = access.subscribe(invalidate);
+            return () => {
+              alive.current = false;
+              unsubscribe();
+            };
+          }, [access]);
+          useEffect(() => {
+            const current = pendingRef.current;
+            if (current && states.get(current.id) === 'queued') updatePending(null);
+          }, [states]);
+
+          function allowed() {
+            return access.getSnapshot() === true && ctx.sessions.binding(binding.sessionId) === binding;
+          }
+          function attemptSend(action, fromConfirmation = false) {
+            if (!alive.current || !allowed()) return;
+            if (fromConfirmation && pendingRef.current !== action) return;
+            const state = store.getSnapshot().get(action.id);
+            if (state === 'sending' || state === 'queued') return;
+            setLastActionId(action.id);
+            store.submit(action);
           }
 
-          const busy = status === 'sending';
+          const lastState = lastActionId === null ? undefined : states.get(lastActionId);
+          const lastAction = lastActionId === null ? undefined : preview.actions.find(action => action.id === lastActionId);
+          const status = !writable && preview.actions.length ? t('readOnly')
+            : lastState === 'queued' ? `${t('queued')} · ${lastAction?.label ?? ''}`
+            : lastState === 'sending' ? t('sending')
+            : lastState === 'failed' ? t('failed') : '';
           const isHtml = preview.kind === 'html';
           function toggle() {
-            setPending(null);
+            updatePending(null);
             setOpen(!open);
           }
           function selectAction(action, trigger) {
-            if (!writable || sending.current) return;
+            if (!alive.current || !allowed()) return;
+            const state = store.getSnapshot().get(action.id);
+            if (state === 'sending' || state === 'queued') return;
             returnFocus.current = trigger ?? openControl.current;
-            setStatus('');
-            setPending(action);
+            setLastActionId(null);
+            updatePending(action);
           }
 
           return h('section', {
@@ -261,39 +378,54 @@ function frameDocument(preview, token, writable, emptyLabel, language = 'en') {
               border: '1px solid var(--dsw-alias-border-l2)', color: 'var(--dsw-alias-label-primary)' },
           }, h('div', { id: heading, style: { fontWeight: 600 } }, preview.title),
           h('div', { style: rowStyle }, isHtml
-            ? button(t(open ? 'close' : 'open'), toggle, busy, { ref: openControl, 'aria-expanded': open, 'aria-controls': frameRegion })
-            : preview.actions.map(action => button(action.label, event => {
-              if (action.label === action.message) void send(action);
-              else selectAction(action, event.currentTarget);
-            }, !writable, { key: action.id, 'aria-disabled': busy }))),
+            ? button(t(open ? 'close' : 'open'), toggle, false, { ref: openControl, 'aria-expanded': open, 'aria-controls': frameRegion })
+            : preview.actions.map(action => {
+              const state = states.get(action.id);
+              const disabled = !writable || state === 'sending' || state === 'queued';
+              return button(action.label, event => {
+                if (action.label === action.message) attemptSend(action);
+                else selectAction(action, event.currentTarget);
+              }, disabled, { key: action.id, 'aria-disabled': disabled });
+            })),
           isHtml && h('div', { id: frameRegion, hidden: !open }, open && h(HtmlFrame, { preview, writable, t,
+            access,
             language: t('open') === dictionaries.zh.open ? 'zh' : 'en',
             onAction: selectAction })),
           pending && writable && h('div', null,
             h('p', { id: messageId, style: { marginBlock: 8, whiteSpace: 'pre-wrap', unicodeBidi: 'plaintext' } }, pending.message),
             h('div', { style: rowStyle },
-              button(t('confirm'), () => void send(pending), false, {
-                ref: confirmation, 'aria-describedby': messageId, 'aria-disabled': busy,
+              button(t('confirm'), () => attemptSend(pending, true),
+                states.get(pending.id) === 'sending' || states.get(pending.id) === 'queued', {
+                ref: confirmation, 'aria-describedby': messageId,
+                'aria-disabled': states.get(pending.id) === 'sending' || states.get(pending.id) === 'queued',
               }),
-              button(t('cancel'), () => setPending(null), busy))),
+              button(t('cancel'), () => updatePending(null), states.get(pending.id) === 'sending'))),
           h('div', { role: 'status', style: { marginTop: status || !writable ? 8 : 0,
             fontSize: '0.875em', color: 'var(--dsw-alias-label-secondary)' } },
-          !writable && preview.actions.length ? t('readOnly') : status === 'queued' ? `${t('queued')} · ${queued}` : status ? t(status) : ''));
+          status));
         }
 
-        function TurnPreviews({ seq, turn, sessionId, useAccess, t }) {
-          const writable = useAccess('session/prompt');
-          const binding = ctx.sessions.binding(sessionId);
+        function TurnPreviews({ seq, turn, sessionId, t }) {
+          const access = ctx.remoteAccess.source('session', sessionId, 'session/prompt');
+          const writable = useSyncExternalStore(
+            listener => access.subscribe(listener),
+            () => access.getSnapshot() === true,
+          );
+          const binding = useSyncExternalStore(
+            listener => ctx.sessions.list.subscribe(listener),
+            () => ctx.sessions.binding(sessionId),
+          );
           const source = binding?.eventSource;
           const closed = turn.status === 'closed';
           const cards = useSyncExternalStore(closed && source
             ? listener => source.subscribe(listener)
             : subscribeNone,
-            () => closed ? cardsInTurn(source?.getSnapshot(), turn.turn) : EMPTY);
+            () => closed && source ? cardsInTurn(source.getSnapshot(), turn.turn) : EMPTY);
           // Tail seq can be the final assistant message. The turn identity is the grouping key.
-          if (!binding || !Number.isInteger(seq) || turn.status !== 'closed') return null;
+          if (!binding || !Number.isInteger(seq) || !closed) return null;
+          const identity = bindingKey(binding);
           return cards.map(({ seq: cardSeq, preview }) => h(PreviewCard, {
-            key: `${sessionId}:${cardSeq}`, preview, binding, writable, t,
+            key: `${sessionId}:${identity}:${cardSeq}`, preview, binding, writable, access, cardSeq, t,
           }));
         }
 

@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { apply } from './index.js';
 import { CHANNEL, TOOL_NAME, normalizePreview, collectPreviews, readFrameAction } from './protocol.js';
 import { frameDocument } from './frame.js';
@@ -56,4 +58,819 @@ test('frame serializes HTML inside the trusted bootstrap and omits message bodie
   assert.ok(document.includes('\\u003cscript>untrusted()\\u003c/script>'));
   assert.ok(document.includes("default-src 'none'; script-src 'nonce-abcdef'"));
   assert.ok(!document.includes(first.message));
+});
+
+// Thin test host and tiny hooks renderer for exercising the generated client bundle.
+const clientSource = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
+const flushMicrotasks = () => new Promise(resolve => setImmediate(resolve));
+
+function createRenderRuntime() {
+  let root = null;
+  let current = null;
+  let pendingEffects = [];
+  let dirty = false;
+  let scheduled = false;
+  let rendering = false;
+  let ids = 0;
+
+  function schedule() {
+    if (!root) return;
+    dirty = true;
+    if (scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      flush();
+    });
+  }
+  function hook(factory) {
+    const fiber = current;
+    const index = fiber.hookIndex++;
+    if (index >= fiber.hooks.length) fiber.hooks[index] = factory();
+    return fiber.hooks[index];
+  }
+  const react = {
+    createElement(type, props, ...children) {
+      const next = { ...(props ?? {}) };
+      if (children.length === 1) next.children = children[0];
+      else if (children.length > 1) next.children = children;
+      return { type, props: next };
+    },
+    useId() {
+      return hook(() => ({ id: `:r${++ids}:` })).id;
+    },
+    useRef(initial) {
+      return hook(() => ({ current: initial }));
+    },
+    useState(initial) {
+      const fiber = current;
+      const slot = hook(() => ({ value: typeof initial === 'function' ? initial() : initial }));
+      function setState(next) {
+        if (!fiber.mounted) return;
+        const value = typeof next === 'function' ? next(slot.value) : next;
+        if (Object.is(value, slot.value)) return;
+        slot.value = value;
+        schedule();
+      }
+      return [slot.value, setState];
+    },
+    useEffect(effect, deps) {
+      const fiber = current;
+      const slot = hook(() => ({ init: true, deps: null, cleanup: null }));
+      const changed = slot.init || !deps || !slot.deps || deps.length !== slot.deps.length
+        || deps.some((value, index) => !Object.is(value, slot.deps[index]));
+      if (!changed) return;
+      slot.init = false;
+      slot.deps = deps ? deps.slice() : null;
+      pendingEffects.push({ fiber, slot, effect });
+    },
+    useMemo(factory, deps) {
+      const slot = hook(() => ({ init: true, deps: null, value: undefined }));
+      const changed = slot.init || !deps || !slot.deps || deps.length !== slot.deps.length
+        || deps.some((value, index) => !Object.is(value, slot.deps[index]));
+      if (changed) {
+        slot.init = false;
+        slot.deps = deps ? deps.slice() : null;
+        slot.value = factory();
+      }
+      return slot.value;
+    },
+    useSyncExternalStore(subscribe, getSnapshot) {
+      const fiber = current;
+      const slot = hook(() => ({ unsubscribe: null }));
+      if (slot.unsubscribe) slot.unsubscribe();
+      const unsubscribe = subscribe(() => {
+        if (fiber.mounted) schedule();
+      });
+      slot.unsubscribe = typeof unsubscribe === 'function' ? unsubscribe : null;
+      return getSnapshot();
+    },
+  };
+
+  function unmount(fiber) {
+    if (!fiber || !fiber.mounted) return;
+    fiber.mounted = false;
+    for (const child of fiber.children) unmount(child);
+    for (const slot of fiber.hooks) {
+      if (typeof slot.cleanup === 'function') {
+        const cleanup = slot.cleanup;
+        slot.cleanup = null;
+        cleanup();
+      }
+      if (typeof slot.unsubscribe === 'function') {
+        const unsubscribe = slot.unsubscribe;
+        slot.unsubscribe = null;
+        unsubscribe();
+      }
+    }
+    if (fiber.kind === 'host' && fiber.props.ref && typeof fiber.props.ref === 'object') {
+      fiber.props.ref.current = null;
+    }
+  }
+  function collect(value, out) {
+    if (Array.isArray(value)) {
+      for (const item of value) collect(item, out);
+    } else if (value === null || value === undefined || typeof value === 'boolean') {
+      return;
+    } else if (typeof value === 'string' || typeof value === 'number') {
+      out.push({ type: '#text', props: { value: String(value) } });
+    } else {
+      out.push(value);
+    }
+  }
+  function createFiber(vnode, parent, key) {
+    const type = vnode.type;
+    const kind = type === '#text' ? 'text' : typeof type === 'function' ? 'comp' : 'host';
+    return { kind, type, key, props: vnode.props ?? {}, parent, children: [], hooks: [], hookIndex: 0, mounted: true };
+  }
+  function reconcile(parent, vnodes) {
+    const old = parent.children;
+    const used = new Set();
+    const next = [];
+    for (let index = 0; index < vnodes.length; index++) {
+      const vnode = vnodes[index];
+      const rawKey = vnode.props && Object.prototype.hasOwnProperty.call(vnode.props, 'key')
+        ? vnode.props.key : null;
+      const key = rawKey === null || rawKey === undefined ? null : rawKey;
+      let match = null;
+      if (key !== null) {
+        match = old.find(fiber => !used.has(fiber) && fiber.key === key && fiber.type === vnode.type) ?? null;
+      } else {
+        const candidate = old[index];
+        if (candidate && !used.has(candidate) && candidate.key === null && candidate.type === vnode.type) match = candidate;
+      }
+      if (match) {
+        used.add(match);
+        match.props = vnode.props ?? {};
+        next.push(match);
+        renderFiber(match);
+      } else {
+        const fiber = createFiber(vnode, parent, key);
+        next.push(fiber);
+        renderFiber(fiber);
+      }
+    }
+    for (const fiber of old) if (!used.has(fiber)) unmount(fiber);
+    parent.children = next;
+  }
+  function renderFiber(fiber) {
+    if (fiber.kind === 'text') return;
+    if (fiber.kind === 'comp') {
+      const previous = current;
+      current = fiber;
+      fiber.hookIndex = 0;
+      let output;
+      try {
+        output = fiber.type(fiber.props);
+      } finally {
+        current = previous;
+      }
+      const vnodes = [];
+      collect(output, vnodes);
+      reconcile(fiber, vnodes);
+      return;
+    }
+    if (!fiber.dom) {
+      fiber.dom = {
+        tag: fiber.type, props: fiber.props, contentWindow: fiber.type === 'iframe' ? {} : undefined,
+        focus() {},
+      };
+    }
+    fiber.dom.props = fiber.props;
+    if (fiber.props.ref && typeof fiber.props.ref === 'object') fiber.props.ref.current = fiber.dom;
+    const vnodes = [];
+    collect(fiber.props.children, vnodes);
+    reconcile(fiber, vnodes);
+  }
+  function flush() {
+    if (!root) return;
+    if (rendering) {
+      dirty = true;
+      return;
+    }
+    rendering = true;
+    try {
+      let guard = 0;
+      do {
+        dirty = false;
+        pendingEffects = [];
+        renderFiber(root);
+        const effects = pendingEffects;
+        pendingEffects = [];
+        for (const { fiber, slot, effect } of effects) {
+          if (!fiber.mounted) continue;
+          if (slot.cleanup) {
+            const cleanup = slot.cleanup;
+            slot.cleanup = null;
+            cleanup();
+          }
+          if (!fiber.mounted) continue;
+          const cleanup = effect();
+          slot.cleanup = typeof cleanup === 'function' ? cleanup : null;
+        }
+      } while (dirty && ++guard < 50);
+    } finally {
+      rendering = false;
+    }
+  }
+  function mount(type, props) {
+    root = { kind: 'comp', type, key: 'root', props, parent: null, children: [], hooks: [], hookIndex: 0, mounted: true };
+    flush();
+  }
+  function nodes(scope = root) {
+    const found = [];
+    function visit(fiber) {
+      if (!fiber || !fiber.mounted || fiber.kind === 'text') return;
+      found.push(fiber);
+      for (const child of fiber.children) visit(child);
+    }
+    visit(scope);
+    return found;
+  }
+  function textOf(fiber) {
+    if (!fiber) return '';
+    if (fiber.kind === 'text') return fiber.props.value ?? '';
+    return fiber.children.map(textOf).join('');
+  }
+  function click(fiber) {
+    if (!fiber || fiber.props.disabled) return false;
+    fiber.props.onClick?.({ currentTarget: fiber.dom });
+    return true;
+  }
+  function invoke(fiber) {
+    if (!fiber || typeof fiber.props.onClick !== 'function') return false;
+    fiber.props.onClick({ currentTarget: fiber.dom });
+    return true;
+  }
+  return {
+    react, flush, mount, nodes, textOf, click, invoke,
+    updateProps(patch) {
+      if (!root) return;
+      root.props = { ...root.props, ...patch };
+      schedule();
+    },
+    unmount() {
+      if (!root) return;
+      const old = root;
+      root = null;
+      unmount(old);
+    },
+  };
+}
+
+function createHost({ sessionId = 'session-1' } = {}) {
+  let promptImpl = async () => ({ ok: true, value: { accepted: true } });
+  const promptCalls = [];
+  const listListeners = new Set();
+  const accessSources = new Map();
+  const requestedAccess = [];
+  function createSource(initialEntries = []) {
+    let entries = [...initialEntries];
+    let hasMore = false;
+    let revision = 0;
+    let snapshot = { entries, hasMore, revision, change: { kind: 'replace', entries } };
+    const listeners = new Set();
+    function commit(nextEntries, nextHasMore, change) {
+      entries = [...nextEntries];
+      hasMore = nextHasMore;
+      revision += 1;
+      snapshot = { entries, hasMore, revision, change };
+      for (const listener of [...listeners]) listener();
+    }
+    return {
+      getSnapshot: () => snapshot,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      replace(nextEntries, more = false) {
+        commit(nextEntries, more, { kind: 'replace', entries: [...nextEntries] });
+      },
+      prepend(olderEntries, more = false) {
+        commit([...olderEntries, ...entries], more, { kind: 'prepend', entries: [...olderEntries] });
+      },
+    };
+  }
+  function newBinding(initialEntries = []) {
+    const eventSource = createSource(initialEntries);
+    const binding = {
+      sessionId,
+      eventSource,
+      ctx: {},
+      session: {
+        prompt(content, mode) {
+          promptCalls.push({ binding, content, mode });
+          return promptImpl(content, mode, binding);
+        },
+      },
+    };
+    return binding;
+  }
+  let binding = newBinding();
+  const sessions = {
+    binding(id) {
+      return id === sessionId ? binding : undefined;
+    },
+    list: {
+      getSnapshot: () => ({}),
+      subscribe(listener) {
+        listListeners.add(listener);
+        return () => { listListeners.delete(listener); };
+      },
+    },
+  };
+  const remoteAccess = {
+    source(kind, id, action) {
+      requestedAccess.push([kind, id, action]);
+      const key = `${kind}\0${id}\0${action}`;
+      let source = accessSources.get(key);
+      if (!source) {
+        let value = true;
+        const listeners = new Set();
+        source = {
+          getSnapshot: () => value,
+          subscribe(listener) {
+            listeners.add(listener);
+            return () => { listeners.delete(listener); };
+          },
+          set(next) {
+            if (value === next) return;
+            value = next;
+            for (const listener of [...listeners]) listener();
+          },
+        };
+        accessSources.set(key, source);
+      }
+      return source;
+    },
+  };
+  function notifyList() {
+    for (const listener of [...listListeners]) listener();
+  }
+  return {
+    promptCalls,
+    sessions,
+    remoteAccess,
+    requestedAccess,
+    access: remoteAccess.source('session', sessionId, 'session/prompt'),
+    get binding() { return binding; },
+    get eventSource() { return binding.eventSource; },
+    setPrompt(fn) { promptImpl = fn; },
+    replaceBinding(initialEntries = []) {
+      binding = newBinding(initialEntries);
+      notifyList();
+      return binding;
+    },
+    dropBinding() {
+      binding = undefined;
+      notifyList();
+    },
+    notifyList,
+  };
+}
+
+function loadClient(react) {
+  let plugin;
+  const messageListeners = new Set();
+  const fakeWindow = {
+    __ModuleLoader__: {
+      load(definition) {
+        plugin = definition.factory(() => react);
+      },
+    },
+    addEventListener(type, listener) {
+      if (type === 'message') messageListeners.add(listener);
+    },
+    removeEventListener(type, listener) {
+      if (type === 'message') messageListeners.delete(listener);
+    },
+  };
+  runInNewContext(clientSource, { window: fakeWindow, crypto: globalThis.crypto, console });
+  return {
+    plugin,
+    dispatchMessage(event) {
+      for (const listener of [...messageListeners]) listener(event);
+    },
+    messageListenerCount: () => messageListeners.size,
+  };
+}
+
+const dictionary = {
+  open: 'Open HTML preview', close: 'Close preview', confirm: 'Send this message', cancel: 'Cancel',
+  readOnly: 'This session is read-only.', sending: 'Sending…', queued: 'Queued',
+  failed: 'Couldn’t send. Try again.', empty: 'The preview contains no supported content.',
+};
+
+function mountPlugin({ sessionId = 'session-1', turn = { turn: 1, status: 'closed' }, seq = 2, entries = [] } = {}) {
+  const runtime = createRenderRuntime();
+  const loaded = loadClient(runtime.react);
+  const host = createHost({ sessionId });
+  host.eventSource.replace(entries);
+  const registrations = [];
+  const locales = [];
+  let injectedSlot;
+  const ctx = {
+    effect(fn) { return fn(); },
+    locale: { register(name, dictionaries) { locales.push(dictionaries); return () => {}; } },
+    slots: {
+      inject(name, cb) { injectedSlot = name; return cb(); },
+      register(meta, component) { registrations.push({ meta, component }); return () => {}; },
+    },
+    sessions: host.sessions,
+    remoteAccess: host.remoteAccess,
+  };
+  loaded.plugin.apply(ctx);
+  const t = key => locales[0]?.en[key] ?? key;
+  runtime.mount(registrations[0].component, {
+    seq, turn, sessionId, t, useAccess: action => host.remoteAccess.source('session', sessionId, action).getSnapshot(),
+  });
+  runtime.flush();
+  const ui = {
+    runtime, host, loaded, t, registrations, locales, injectedSlot, sessionId,
+    settle: async () => {
+      await flushMicrotasks();
+      runtime.flush();
+    },
+    sections() {
+      return runtime.nodes().filter(f => f.kind === 'host' && f.type === 'section');
+    },
+    card(title) {
+      return ui.sections().find(section => runtime.textOf(section.children[0]) === title);
+    },
+    button(scope, label) {
+      return runtime.nodes(scope).find(f => f.kind === 'host' && f.type === 'button' && runtime.textOf(f) === label);
+    },
+    status(scope) {
+      const node = runtime.nodes(scope).find(f => f.kind === 'host' && f.props.role === 'status');
+      return node ? runtime.textOf(node) : '';
+    },
+    iframe(scope) {
+      return runtime.nodes(scope).find(f => f.kind === 'host' && f.type === 'iframe');
+    },
+  };
+  return ui;
+}
+
+const makeEvent = (seq, type, data, surfaceOp) => ({ type: 'event', event: { type, seq, data, surfaceOp } });
+const textParts = value => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }];
+const nativeCardEntries = (preview, { turn = 1, callId = 'card', start = 1 } = {}) => [
+  makeEvent(start, 'tool/call', { turn, callId, name: TOOL_NAME }),
+  makeEvent(start + 1, 'tool/result', {
+    turn, message: { source: { callId }, content: textParts(preview), isError: false },
+  }, 'append'),
+];
+
+test('replay skips malformed entries independently, dedupes legal seqs, and keeps attribution', () => {
+  const call = (seq, callId, turn = 1, name = TOOL_NAME) => makeEvent(seq, 'tool/call', { turn, callId, name });
+  const result = (seq, callId, { turn = 1, value = choices, isError = false, surfaceOp = 'append', content } = {}) =>
+    makeEvent(seq, 'tool/result', {
+      turn, message: { source: { callId }, content: content ?? textParts(value), isError },
+    }, surfaceOp);
+  const dispatch = (seq, data) => makeEvent(seq, 'tool/ptc-dispatch', { name: TOOL_NAME, isError: false, ...data });
+  const other = { ...choices, title: '另一个' };
+  const third = { ...choices, title: '第三个' };
+  const throwingEntry = {};
+  Object.defineProperty(throwingEntry, 'type', { get() { throw new Error('bad entry'); } });
+  const throwingEvent = { type: 'event' };
+  Object.defineProperty(throwingEvent, 'event', { get() { throw new Error('bad event'); } });
+  let cards;
+  assert.doesNotThrow(() => {
+    cards = collectPreviews([
+      null, undefined, 42, 'x', {}, { type: 'event' }, { type: 'event', event: null },
+      { type: 'transient', event: { seq: 1 } }, throwingEntry, throwingEvent,
+      { type: 'event', event: { type: 'tool/result', seq: 2, data: null, surfaceOp: 'append' } },
+      call(3, 'good'), result(4, 'good'), result(4, 'good'),
+      result(5, 'good', { surfaceOp: 'replace' }), result(6, 'good', { isError: true }),
+      result(7, 'good', { value: 'not json' }), result(8, 'good', { value: { ...choices, version: 2 } }),
+      result(9, 'missing'), result(10, 'good', { turn: 'bad' }),
+      call(11, 'other', 2, 'other_tool'), result(12, 'other', { turn: 2 }),
+      result(-1, 'good'), result('14', 'good'), result(15.5, 'good'),
+      result(17, 'good', { content: 'not an array' }), result(18, 'good', { content: [null, { type: 'text', text: 7 }] }),
+      call(20, 'root', 5, 'run_code'), dispatch(21, { turn: 5, content: textParts(other) }),
+      dispatch(21, { turn: 5, content: textParts(other) }),
+      call(30, 'root6', 6, 'run_code'), dispatch(31, { rootCallId: 'root6', content: textParts(third) }),
+      makeEvent(32, 'tool/ptc-dispatch', { turn: 7, name: TOOL_NAME, isError: true, content: textParts(choices) }),
+      dispatch(33, { rootCallId: 'missing', content: textParts(choices) }),
+      dispatch(34, { turn: 7, name: 'other', content: textParts(choices) }),
+    ]);
+  });
+  assert.deepEqual(cards.get(1), [{ seq: 4, preview: choices }]);
+  assert.deepEqual(cards.get(5), [{ seq: 21, preview: other }]);
+  assert.deepEqual(cards.get(6), [{ seq: 31, preview: third }]);
+  assert.deepEqual([...cards.keys()].sort((a, b) => a - b), [1, 5, 6]);
+  assert.equal(collectPreviews(null).size, 0);
+  assert.equal(collectPreviews(undefined).size, 0);
+});
+
+test('generated client registers the turn tail and projects closed turns only', () => {
+  const entries = [
+    makeEvent(1, 'tool/call', { turn: 1, callId: 'c1', name: TOOL_NAME }),
+    makeEvent(2, 'tool/result', { turn: 1, message: { source: { callId: 'c1' }, content: textParts(choices), isError: false } }, 'append'),
+    makeEvent(3, 'tool/call', { turn: 1, callId: 'c2', name: TOOL_NAME }),
+    makeEvent(4, 'tool/result', { turn: 1, message: { source: { callId: 'c2' }, content: textParts({ ...choices, title: '另一个' }), isError: false } }, 'append'),
+    makeEvent(5, 'tool/call', { turn: 2, callId: 'root', name: 'run_code' }),
+    makeEvent(6, 'tool/ptc-dispatch', { rootCallId: 'root', name: TOOL_NAME, isError: false, content: textParts({ ...choices, title: '第三个' }) }),
+  ];
+  const ui = mountPlugin({ entries, turn: { turn: 1, status: 'open' } });
+  assert.ok(ui.loaded.plugin.inject.includes('remoteAccess'));
+  assert.equal(ui.injectedSlot, 'conversation.chat.turnTail');
+  assert.deepEqual({ ...ui.registrations[0].meta }, { name: 'conversation.chat.turnTail', id: 'local-html-preview', locale: 'local-html-preview' });
+  assert.ok(ui.locales[0].en && ui.locales[0].zh);
+  assert.equal(ui.sections().length, 0);
+  ui.runtime.updateProps({ turn: { turn: 1, status: 'unknown' } });
+  ui.runtime.flush();
+  assert.equal(ui.sections().length, 0);
+  ui.runtime.updateProps({ turn: { turn: 1, status: 'closed' } });
+  ui.runtime.flush();
+  assert.deepEqual(ui.sections().map(section => ui.runtime.textOf(section.children[0])), ['下一步', '另一个']);
+  ui.runtime.updateProps({ turn: { turn: 2, status: 'closed' }, seq: 6 });
+  ui.runtime.flush();
+  assert.deepEqual(ui.sections().map(section => ui.runtime.textOf(section.children[0])), ['第三个']);
+});
+
+test('a tail page recovers after prepend and re-projects when the window is replaced', () => {
+  const resultEntry = makeEvent(3, 'tool/result', {
+    turn: 1, message: { source: { callId: 'native' }, content: textParts(choices), isError: false },
+  }, 'append');
+  const dispatchEntry = makeEvent(4, 'tool/ptc-dispatch', {
+    rootCallId: 'root', name: TOOL_NAME, isError: false, content: textParts({ ...choices, title: 'PTC 卡' }),
+  });
+  const ui = mountPlugin({ entries: [resultEntry, dispatchEntry] });
+  const titles = () => ui.sections().map(section => ui.runtime.textOf(section.children[0]));
+  assert.deepEqual(titles(), []);
+  ui.host.eventSource.prepend([
+    makeEvent(1, 'tool/call', { turn: 1, callId: 'native', name: TOOL_NAME }),
+    makeEvent(2, 'tool/call', { turn: 1, callId: 'root', name: 'run_code' }),
+  ]);
+  ui.runtime.flush();
+  assert.deepEqual(titles(), ['下一步', 'PTC 卡']);
+  ui.host.eventSource.replace([
+    makeEvent(10, 'tool/call', { turn: 1, callId: 'replacement', name: TOOL_NAME }),
+    makeEvent(11, 'tool/result', {
+      turn: 1, message: { source: { callId: 'replacement' }, content: textParts({ ...choices, title: '另一个' }), isError: false },
+    }, 'append'),
+  ]);
+  ui.runtime.flush();
+  assert.deepEqual(titles(), ['另一个']);
+  assert.equal(ui.host.promptCalls.length, 0);
+  ui.host.eventSource.replace([]);
+  ui.runtime.flush();
+  assert.deepEqual(titles(), []);
+});
+
+test('HTML previews are read-only viewable and frame actions share live session permission', () => {
+  const htmlPreview = {
+    version: 1, kind: 'html', title: 'HTML 卡',
+    html: '<p>Hello</p><button data-action="summary">摘要</button>',
+    actions: [first, second],
+  };
+  const entries = [
+    makeEvent(1, 'tool/call', { turn: 1, callId: 'html', name: TOOL_NAME }),
+    makeEvent(2, 'tool/result', { turn: 1, message: { source: { callId: 'html' }, content: textParts(htmlPreview), isError: false } }, 'append'),
+  ];
+  const ui = mountPlugin({ entries });
+  const card = () => ui.card('HTML 卡');
+  const open = ui.button(card(), ui.t('open'));
+  assert.ok(open && !open.props.disabled);
+  assert.equal(ui.iframe(card()), undefined);
+  assert.equal(ui.runtime.click(open), true);
+  ui.runtime.flush();
+  const iframe = ui.iframe(card());
+  assert.ok(iframe);
+  assert.equal(iframe.props.sandbox, 'allow-scripts');
+  assert.equal(iframe.props.referrerPolicy, 'no-referrer');
+  assert.ok(iframe.props.srcDoc.includes("default-src 'none'"));
+  assert.ok(iframe.props.srcDoc.includes('"writable":true'));
+  assert.equal(ui.loaded.messageListenerCount(), 1);
+  const nonceOf = () => ui.iframe(card()).props.srcDoc.match(/script-src 'nonce-([^']+)'/)[1];
+  const nonce = iframe.props.srcDoc.match(/script-src 'nonce-([^']+)'/)[1];
+  const message = data => ui.loaded.dispatchMessage({ source: iframe.dom.contentWindow, origin: 'null', data });
+  const valid = { channel: CHANNEL, token: nonce, action: first.id };
+  message({ ...valid, token: 'wrong' });
+  message({ ...valid, extra: true });
+  ui.loaded.dispatchMessage({ source: {}, origin: 'null', data: valid });
+  ui.loaded.dispatchMessage({ source: iframe.dom.contentWindow, origin: 'https://example.org', data: valid });
+  ui.runtime.flush();
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+  message(valid);
+  ui.runtime.flush();
+  assert.ok(ui.runtime.textOf(card()).includes(first.message));
+  const confirm = ui.button(card(), ui.t('confirm'));
+  assert.ok(confirm);
+  ui.host.access.set(false);
+  assert.equal(ui.runtime.invoke(confirm), true);
+  message(valid);
+  ui.runtime.flush();
+  assert.equal(ui.host.promptCalls.length, 0);
+  assert.ok(!ui.runtime.textOf(card()).includes(first.message));
+  assert.equal(ui.status(card()), ui.t('readOnly'));
+  assert.ok(ui.iframe(card()).props.srcDoc.includes('"writable":false'));
+  ui.host.access.set(true);
+  ui.runtime.flush();
+  assert.equal(ui.status(card()), '');
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+  assert.ok(ui.iframe(card()).props.srcDoc.includes('"writable":true'));
+  assert.notEqual(nonceOf(), nonce);
+  message(valid);
+  ui.runtime.flush();
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+  message({ ...valid, token: nonceOf() });
+  ui.runtime.flush();
+  assert.ok(ui.button(card(), ui.t('confirm')));
+  ui.host.access.set(false);
+  ui.runtime.flush();
+  assert.equal(ui.runtime.click(ui.button(card(), ui.t('close'))), true);
+  ui.runtime.flush();
+  assert.equal(ui.iframe(card()), undefined);
+  assert.equal(ui.loaded.messageListenerCount(), 0);
+  assert.equal(ui.runtime.click(ui.button(card(), ui.t('open'))), true);
+  ui.runtime.flush();
+  assert.ok(ui.iframe(card()));
+  assert.equal(ui.loaded.messageListenerCount(), 1);
+  assert.equal(ui.host.promptCalls.length, 0);
+});
+
+test('revoking access disables choices and restores controls without reviving an invalidated confirmation', async () => {
+  const ui = mountPlugin({ entries: nativeCardEntries(choices) });
+  const card = () => ui.card('下一步');
+  assert.equal(ui.runtime.click(ui.button(card(), first.label)), true);
+  ui.runtime.flush();
+  assert.ok(ui.button(card(), ui.t('confirm')));
+  assert.ok(ui.runtime.textOf(card()).includes(first.message));
+  ui.host.access.set(false);
+  assert.equal(ui.runtime.invoke(ui.button(card(), ui.t('confirm'))), true);
+  assert.equal(ui.host.promptCalls.length, 0);
+  ui.runtime.flush();
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+  assert.equal(ui.button(card(), first.label).props.disabled, true);
+  assert.equal(ui.status(card()), ui.t('readOnly'));
+  ui.host.access.set(true);
+  ui.runtime.flush();
+  assert.equal(ui.status(card()), '');
+  assert.equal(ui.button(card(), first.label).props.disabled, false);
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+  assert.ok(!ui.runtime.textOf(card()).includes(first.message));
+  assert.equal(ui.runtime.click(ui.button(card(), first.label)), true);
+  ui.runtime.flush();
+  const confirm = ui.button(card(), ui.t('confirm'));
+  assert.ok(confirm);
+  assert.equal(ui.runtime.invoke(confirm), true);
+  assert.equal(ui.runtime.invoke(confirm), true);
+  assert.equal(ui.host.promptCalls.length, 1);
+  assert.equal(ui.host.promptCalls[0].content.length, 1);
+  assert.equal(ui.host.promptCalls[0].content[0].type, 'text');
+  assert.equal(ui.host.promptCalls[0].content[0].text, first.message);
+  assert.equal(ui.host.promptCalls[0].mode, 'queue');
+  await ui.settle();
+  assert.equal(ui.status(card()), `${ui.t('queued')} · ${first.label}`);
+  assert.equal(ui.button(card(), first.label).props.disabled, true);
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+});
+
+test('a new binding for the same session id isolates state and ignores the old late receipt', async () => {
+  const oldEntries = nativeCardEntries({ ...choices, title: '旧会话卡' }, { callId: 'old', start: 1 });
+  const newEntries = nativeCardEntries({ ...choices, title: '新绑定卡' }, { callId: 'new', start: 10 });
+  const ui = mountPlugin({ entries: oldEntries });
+  const oldBinding = ui.host.binding;
+  const oldSource = oldBinding.eventSource;
+  let resolveOld;
+  const oldPrompt = new Promise(resolve => { resolveOld = resolve; });
+  ui.host.setPrompt((content, mode, binding) => (binding.eventSource === oldSource
+    ? oldPrompt : Promise.resolve({ ok: true, value: { accepted: true } })));
+  const oldCard = () => ui.card('旧会话卡');
+  const newCard = () => ui.card('新绑定卡');
+  assert.equal(ui.runtime.click(ui.button(oldCard(), first.label)), true);
+  ui.runtime.flush();
+  assert.equal(ui.runtime.click(ui.button(oldCard(), ui.t('confirm'))), true);
+  assert.equal(ui.host.promptCalls.length, 1);
+  ui.host.replaceBinding(newEntries);
+  await ui.settle();
+  assert.equal(ui.card('旧会话卡'), undefined);
+  assert.ok(newCard());
+  assert.equal(ui.status(newCard()), '');
+  assert.equal(ui.button(newCard(), first.label).props.disabled, false);
+  assert.ok(!ui.runtime.textOf(newCard()).includes(first.message));
+  resolveOld({ ok: true, value: { accepted: true } });
+  await ui.settle();
+  assert.equal(ui.host.promptCalls.length, 1);
+  assert.equal(ui.status(newCard()), '');
+  assert.equal(ui.button(newCard(), first.label).props.disabled, false);
+  assert.equal(ui.runtime.click(ui.button(newCard(), first.label)), true);
+  ui.runtime.flush();
+  assert.equal(ui.runtime.click(ui.button(newCard(), ui.t('confirm'))), true);
+  await ui.settle();
+  assert.equal(ui.host.promptCalls.length, 2);
+  assert.equal(ui.host.promptCalls[1].binding, ui.host.binding);
+  assert.notEqual(ui.host.binding, oldBinding);
+  assert.equal(ui.status(newCard()), `${ui.t('queued')} · ${first.label}`);
+  assert.equal(ui.button(newCard(), first.label).props.disabled, true);
+});
+
+test('in-flight sends block duplicates, successful actions dedupe per binding/card, and other actions stay independent', async () => {
+  const direct = {
+    version: 1, kind: 'choices', title: '直接操作',
+    actions: [{ id: 'alpha', label: 'Alpha', message: 'Alpha' }, { id: 'beta', label: 'Beta', message: 'Beta' }],
+  };
+  const secondCard = { ...direct, title: '第二张' };
+  const entries = [
+    ...nativeCardEntries(direct, { callId: 'a', start: 1 }),
+    ...nativeCardEntries(secondCard, { callId: 'b', start: 3 }),
+  ];
+  const ui = mountPlugin({ entries });
+  const deferred = [];
+  ui.host.setPrompt(() => {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    deferred.push({ resolve });
+    return promise;
+  });
+  const cardOne = () => ui.card('直接操作');
+  const cardTwo = () => ui.card('第二张');
+  const alphaBefore = ui.button(cardOne(), 'Alpha');
+  assert.equal(ui.runtime.click(alphaBefore), true);
+  assert.equal(ui.runtime.invoke(alphaBefore), true);
+  assert.equal(ui.host.promptCalls.length, 1);
+  ui.runtime.flush();
+  assert.equal(ui.button(cardOne(), 'Alpha').props.disabled, true);
+  assert.equal(ui.status(cardOne()), ui.t('sending'));
+  assert.equal(ui.button(cardOne(), 'Beta').props.disabled, false);
+  assert.equal(ui.runtime.click(ui.button(cardOne(), 'Beta')), true);
+  assert.equal(ui.runtime.click(ui.button(cardTwo(), 'Alpha')), true);
+  assert.equal(ui.host.promptCalls.length, 3);
+  ui.runtime.flush();
+  assert.equal(ui.button(cardOne(), 'Beta').props.disabled, true);
+  assert.equal(ui.button(cardTwo(), 'Alpha').props.disabled, true);
+  deferred[1].resolve({ ok: true, value: { accepted: true } });
+  await ui.settle();
+  assert.equal(ui.status(cardOne()), `${ui.t('queued')} · Beta`);
+  assert.equal(ui.button(cardOne(), 'Beta').props.disabled, true);
+  assert.equal(ui.button(cardOne(), 'Alpha').props.disabled, true);
+  assert.equal(ui.status(cardTwo()), ui.t('sending'));
+  deferred[0].resolve({ ok: true, value: { accepted: true } });
+  await ui.settle();
+  assert.equal(ui.button(cardOne(), 'Alpha').props.disabled, true);
+  assert.equal(ui.runtime.invoke(alphaBefore), true);
+  assert.equal(ui.host.promptCalls.length, 3);
+  assert.equal(ui.runtime.invoke(ui.button(cardTwo(), 'Alpha')), true);
+  assert.equal(ui.host.promptCalls.length, 3);
+  deferred[2].resolve({ ok: true, value: { accepted: true } });
+  await ui.settle();
+  assert.equal(ui.status(cardTwo()), `${ui.t('queued')} · Alpha`);
+  ui.host.eventSource.replace([]);
+  ui.runtime.flush();
+  assert.equal(ui.sections().length, 0);
+  ui.host.eventSource.replace(entries);
+  ui.runtime.flush();
+  const remounted = ui.card('直接操作');
+  assert.ok(remounted);
+  const alphaAgain = ui.button(remounted, 'Alpha');
+  const betaAgain = ui.button(remounted, 'Beta');
+  assert.equal(alphaAgain.props.disabled, true);
+  assert.equal(betaAgain.props.disabled, true);
+  assert.equal(ui.runtime.invoke(alphaAgain), true);
+  assert.equal(ui.runtime.invoke(betaAgain), true);
+  assert.equal(ui.host.promptCalls.length, 3);
+});
+
+test('failed sends can be retried while other actions stay independent', async () => {
+  const direct = {
+    version: 1, kind: 'choices', title: '直接操作',
+    actions: [{ id: 'alpha', label: 'Alpha', message: 'Alpha' }, { id: 'beta', label: 'Beta', message: 'Beta' }],
+  };
+  const ui = mountPlugin({ entries: nativeCardEntries(direct) });
+  const card = () => ui.card('直接操作');
+  let outcome = { ok: false, error: new Error('denied') };
+  ui.host.setPrompt(async () => outcome);
+  assert.equal(ui.runtime.click(ui.button(card(), 'Alpha')), true);
+  await ui.settle();
+  assert.equal(ui.host.promptCalls.length, 1);
+  assert.equal(ui.status(card()), ui.t('failed'));
+  assert.equal(ui.button(card(), 'Alpha').props.disabled, false);
+  assert.equal(ui.button(card(), 'Beta').props.disabled, false);
+  outcome = { ok: true, value: { accepted: true } };
+  assert.equal(ui.runtime.click(ui.button(card(), 'Alpha')), true);
+  await ui.settle();
+  assert.equal(ui.host.promptCalls.length, 2);
+  assert.equal(ui.status(card()), `${ui.t('queued')} · Alpha`);
+  assert.equal(ui.button(card(), 'Alpha').props.disabled, true);
+  assert.equal(ui.button(card(), 'Beta').props.disabled, false);
+  let rejectBeta = true;
+  ui.host.setPrompt(async () => {
+    if (rejectBeta) {
+      rejectBeta = false;
+      throw new Error('network');
+    }
+    return { ok: true, value: { accepted: true } };
+  });
+  assert.equal(ui.runtime.click(ui.button(card(), 'Beta')), true);
+  await ui.settle();
+  assert.equal(ui.status(card()), ui.t('failed'));
+  assert.equal(ui.button(card(), 'Beta').props.disabled, false);
+  assert.equal(ui.button(card(), 'Alpha').props.disabled, true);
+  assert.equal(ui.runtime.click(ui.button(card(), 'Beta')), true);
+  await ui.settle();
+  assert.equal(ui.status(card()), `${ui.t('queued')} · Beta`);
+  assert.equal(ui.button(card(), 'Beta').props.disabled, true);
+  assert.equal(ui.button(card(), 'Alpha').props.disabled, true);
+  assert.equal(ui.host.promptCalls.length, 4);
 });
