@@ -1,4 +1,174 @@
-import { CHANNEL } from './protocol.js';
+import { CHANNEL, STATE_LIMIT, TEXT_VALUE_LIMIT } from './protocol.js';
+
+/** Apply the host theme now and whenever the host posts a new one. Runs inside the frame. */
+function themeBootstrap({ theme, token, channel }) {
+  const root = document.documentElement;
+  function apply(next) {
+    if (!next || typeof next !== 'object') return;
+    if (next.scheme === 'light' || next.scheme === 'dark') root.style.colorScheme = next.scheme;
+    for (const [name, value] of Object.entries(next.vars ?? {})) {
+      if (name.startsWith('--dsh-')) root.style.setProperty(name, value);
+    }
+  }
+  apply(theme);
+  window.addEventListener('message', ({ source, data }) => {
+    if (source === parent && data?.channel === channel && data.token === token) apply(data.theme);
+  });
+}
+
+/** Draw one declared chart from validated data. Runs inside the frame. */
+function chartElement(chart) {
+  const zh = document.documentElement.lang === 'zh';
+  const height = 200;
+  const plot = { top: 18, bottom: 24, right: 12 };
+  const ns = 'http://www.w3.org/2000/svg';
+  const { labels, series, unit } = chart;
+  const number = new Intl.NumberFormat(zh ? 'zh-CN' : 'en', { maximumFractionDigits: 2 });
+  const all = series.flatMap(item => item.values);
+  const compact = new Intl.NumberFormat(zh ? 'zh-CN' : 'en', { notation: 'compact', maximumFractionDigits: 2 });
+  const axis = all.some(value => Math.abs(value) >= 10000) ? compact : number;
+
+  function html(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+  function svg(tag, attributes, target, text) {
+    const element = document.createElementNS(ns, tag);
+    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+    if (text !== undefined) element.textContent = text;
+    target.append(element);
+    return element;
+  }
+  function textWidth(text) {
+    let width = 0;
+    for (const char of text) width += char.codePointAt(0) > 0x2e7f ? 12 : 7;
+    return width;
+  }
+  function shorten(text, width) {
+    if (textWidth(text) <= width) return text;
+    let result = '';
+    for (const char of text) {
+      if (textWidth(`${result}${char}…`) > width) break;
+      result += char;
+    }
+    return `${result}…`;
+  }
+  function scale() {
+    let low = Math.min(...all);
+    let high = Math.max(...all);
+    if (chart.type === 'bar') { low = Math.min(0, low); high = Math.max(0, high); }
+    if (low === high) { low -= chart.type === 'bar' ? 0 : Math.abs(low) / 10 || 1; high += Math.abs(high) / 10 || 1; }
+    const raw = (high - low) / 4;
+    const power = 10 ** Math.floor(Math.log10(raw));
+    const step = power * [1, 2, 2.5, 5, 10].find(factor => raw <= factor * power * 1.000001);
+    low = Math.floor(low / step) * step;
+    high = Math.ceil(high / step) * step;
+    const ticks = Array.from({ length: Math.round((high - low) / step) + 1 },
+      (_, index) => Number((low + index * step).toPrecision(12)));
+    return { low, high, ticks };
+  }
+
+  const figure = html('figure', 'dsh-chart');
+  figure.append(html('figcaption', '', unit ? `${chart.title} (${unit})` : chart.title));
+  if (series.length > 1) {
+    const legend = html('div', 'dsh-legend');
+    series.forEach((item, index) => {
+      const entry = html('span', '', item.name);
+      const swatch = html('i');
+      swatch.style.background = `var(--dsh-series-${index + 1})`;
+      entry.prepend(swatch);
+      legend.append(entry);
+    });
+    figure.append(legend);
+  }
+  const stage = html('div', 'dsh-chart-stage');
+  const tooltip = html('div', 'dsh-tooltip');
+  tooltip.hidden = true;
+  figure.append(stage);
+
+  const { low, high, ticks } = scale();
+  const y = value => plot.top + (high - value) / (high - low) * (height - plot.top - plot.bottom);
+  let drawnWidth = 0;
+  function draw() {
+    const width = Math.floor(stage.clientWidth);
+    if (!width || width === drawnWidth) return;
+    drawnWidth = width;
+    tooltip.hidden = true;
+    const left = Math.max(...ticks.map(tick => textWidth(axis.format(tick)))) + 10;
+    const band = Math.max(1, width - left - plot.right) / labels.length;
+    const center = index => left + band * (index + 0.5);
+    const picture = document.createElementNS(ns, 'svg');
+    for (const [name, value] of Object.entries({ width, height, viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': chart.title })) {
+      picture.setAttribute(name, value);
+    }
+    for (const tick of ticks) {
+      svg('line', { x1: left, x2: width - plot.right, y1: y(tick), y2: y(tick), class: tick === 0 ? 'dsh-zero' : 'dsh-grid' }, picture);
+      svg('text', { x: left - 6, y: y(tick) + 4, 'text-anchor': 'end' }, picture, axis.format(tick));
+    }
+    const labelWidth = Math.min(96, Math.max(...labels.map(textWidth)));
+    const every = Math.max(1, Math.ceil((labelWidth + 8) / band));
+    labels.forEach((label, index) => {
+      if (index % every) return;
+      svg('text', { x: center(index), y: height - 6, 'text-anchor': 'middle' }, picture, shorten(label, every * band - 4));
+    });
+    const marker = svg('rect', { class: 'dsh-band', y: plot.top, height: height - plot.top - plot.bottom, width: band, x: left, visibility: 'hidden' }, picture);
+    if (chart.type === 'bar') {
+      const bar = Math.max(1, Math.min(24, (band * 0.72 - 2 * (series.length - 1)) / series.length));
+      const group = bar * series.length + 2 * (series.length - 1);
+      series.forEach((item, order) => item.values.forEach((value, index) => {
+        const x = center(index) - group / 2 + order * (bar + 2);
+        const end = y(value);
+        const base = y(0);
+        const radius = Math.min(4, bar / 2, Math.abs(end - base));
+        const turn = value < 0 ? -radius : radius;
+        svg('path', { fill: `var(--dsh-series-${order + 1})`,
+          d: `M${x} ${base}V${end + turn}Q${x} ${end} ${x + radius} ${end}H${x + bar - radius}Q${x + bar} ${end} ${x + bar} ${end + turn}V${base}Z` }, picture);
+        const text = axis.format(value);
+        if (series.length === 1 && textWidth(text) <= band - 4) {
+          svg('text', { class: 'dsh-value', x: center(index), y: end + (value < 0 ? 13 : -5), 'text-anchor': 'middle' }, picture, text);
+        }
+      }));
+    } else {
+      series.forEach((item, order) => {
+        const color = `var(--dsh-series-${order + 1})`;
+        svg('polyline', { fill: 'none', stroke: color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round',
+          points: item.values.map((value, index) => `${center(index)},${y(value)}`).join(' ') }, picture);
+        svg('circle', { class: 'dsh-dot', cx: center(labels.length - 1), cy: y(item.values.at(-1)), r: 4, fill: color }, picture);
+      });
+    }
+    function show(event) {
+      const index = Math.min(labels.length - 1, Math.max(0, Math.floor((event.clientX - stage.getBoundingClientRect().left - left) / band)));
+      marker.setAttribute('x', left + index * band);
+      marker.setAttribute('visibility', 'visible');
+      tooltip.replaceChildren(html('strong', '', labels[index]),
+        ...series.map(item => html('div', '', `${item.name}: ${number.format(item.values[index])}${unit ? ` ${unit}` : ''}`)));
+      tooltip.hidden = false;
+      const half = tooltip.offsetWidth / 2;
+      tooltip.style.left = `${Math.max(0, Math.min(width - half * 2, center(index) - half))}px`;
+    }
+    picture.addEventListener('pointermove', show);
+    picture.addEventListener('pointerdown', show);
+    picture.addEventListener('pointerleave', () => { tooltip.hidden = true; marker.setAttribute('visibility', 'hidden'); });
+    stage.replaceChildren(picture, tooltip);
+  }
+  new ResizeObserver(draw).observe(stage);
+
+  const details = html('details', 'dsh-chart-data');
+  details.append(html('summary', '', zh ? '查看数据' : 'View data'));
+  const table = html('table');
+  const head = html('tr');
+  head.append(html('th'), ...series.map(item => html('th', '', item.name)));
+  table.append(head, ...labels.map((label, index) => {
+    const row = html('tr');
+    row.append(html('th', '', label), ...series.map(item => html('td', '', number.format(item.values[index]))));
+    return row;
+  }));
+  details.append(table);
+  figure.append(details);
+  return figure;
+}
 
 function previewBootstrap({ html, actions, token, channel, writable, emptyLabel }) {
   const tags = new Set(('article aside b blockquote br button caption code dd div dl dt em figcaption figure '
@@ -44,15 +214,92 @@ function previewBootstrap({ html, actions, token, channel, writable, emptyLabel 
   }
 }
 
-function richBootstrap({ html, actions, token, channel, writable, emptyLabel }) {
+function richBootstrap({ html, actions, fields, charts, state, limits, token, channel, writable, emptyLabel }, drawChart) {
   const tags = new Set(('article aside b blockquote br button caption code dd details div dl dt em '
-    + 'figcaption figure h1 h2 h3 h4 hr i input kbd label li ol p pre s section small span strong '
+    + 'figcaption figure h1 h2 h3 h4 hr i input kbd label li ol output p pre s section small span strong '
     + 'style summary table tbody td th thead tr ul').split(' '));
   const labels = new Map(actions.map(action => [action.id, action.label]));
   const source = document.createElement('template');
   source.innerHTML = html;
   const root = document.querySelector('main');
   let count = 0;
+  const fieldById = new Map(fields.map(field => [field.id, field]));
+  const controls = new Map(fields.map(field => [field.id, []]));
+  const pendingCharts = new Map(charts.map(chart => [chart.id, chart]));
+  const unplacedActions = new Set(labels.keys());
+
+  function collectValues() {
+    const values = {};
+    for (const field of fields) {
+      const elements = controls.get(field.id);
+      if (field.type === 'choice') values[field.id] = elements.find(element => element.checked)?.value ?? null;
+      else if (field.type === 'multi') {
+        const checked = new Set(elements.filter(element => element.checked).map(element => element.value));
+        values[field.id] = [...checked];
+      } else {
+        const [element] = elements;
+        if (!element.reportValidity()) return null;
+        values[field.id] = field.type === 'number' ? (element.value === '' ? null : element.valueAsNumber)
+          : element.value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, limits.text);
+      }
+    }
+    return values;
+  }
+
+  function actionButton(id) {
+    const element = document.createElement('button');
+    element.type = 'button';
+    element.disabled = !writable;
+    element.textContent = labels.get(id);
+    element.addEventListener('click', event => {
+      if (!event.isTrusted) return;
+      const values = fields.length ? collectValues() : undefined;
+      if (values === null) return;
+      parent.postMessage({ channel, token, action: id, ...(values ? { values } : {}) }, '*');
+    });
+    unplacedActions.delete(id);
+    return element;
+  }
+
+  /** Limits come from the declared field, never from the author's markup. */
+  function bindControl(element, field) {
+    controls.get(field.id).push(element);
+    if (field.type === 'number') {
+      for (const name of ['min', 'max']) if (field[name] !== undefined) element.setAttribute(name, field[name]);
+      element.step = field.step ?? 'any';
+    } else if (field.type === 'text') element.maxLength = limits.text;
+  }
+
+  function acceptInput(type, name, value) {
+    const field = fieldById.get(name);
+    if (type === 'radio' || type === 'checkbox') {
+      return !field || (field.type === (type === 'radio' ? 'choice' : 'multi')
+        && field.options.some(option => option.value === value));
+    }
+    const expected = type === 'number' || type === 'range' ? 'number' : type === 'text' ? 'text' : null;
+    return expected !== null && field?.type === expected && controls.get(field.id).length === 0;
+  }
+
+  /** Plain control for a declared field the author did not place. */
+  function defaultField(field) {
+    const group = document.createElement(field.options ? 'fieldset' : 'label');
+    group.className = 'dsh-field';
+    const caption = document.createElement(field.options ? 'legend' : 'span');
+    caption.textContent = field.label;
+    group.append(caption);
+    for (const option of field.options ?? [null]) {
+      const input = document.createElement('input');
+      input.name = field.id;
+      input.type = field.type === 'choice' ? 'radio' : field.type === 'multi' ? 'checkbox' : field.type;
+      bindControl(input, field);
+      if (!option) { group.append(input); continue; }
+      input.value = option.value;
+      const label = document.createElement('label');
+      label.append(input, option.label);
+      group.append(label);
+    }
+    return group;
+  }
 
   function copyAttributes(element, node, names) {
     for (const name of names) {
@@ -80,24 +327,21 @@ function richBootstrap({ html, actions, token, channel, writable, emptyLabel }) 
       if (node.localName === 'button') {
         const id = node.getAttribute('data-action');
         if (!labels.has(id)) continue;
-        const element = document.createElement('button');
-        element.type = 'button';
-        element.disabled = !writable;
-        element.textContent = labels.get(id);
+        const element = actionButton(id);
         copyAttributes(element, node, ['class', 'id', 'style', 'title']);
         for (const attribute of node.attributes) {
           if (attribute.name.startsWith('aria-')) element.setAttribute(attribute.name, attribute.value);
         }
-        element.addEventListener('click', event => {
-          if (!event.isTrusted) return;
-          parent.postMessage({ channel, token, action: id }, '*');
-        });
         target.append(element);
         continue;
       }
-      if (node.localName === 'input') {
-        const type = node.getAttribute('type');
-        if (type !== 'radio' && type !== 'checkbox') continue;
+      if (node.localName === 'input'
+        && !acceptInput(node.getAttribute('type'), node.getAttribute('name'), node.getAttribute('value'))) continue;
+      const chart = pendingCharts.get(node.getAttribute('data-chart'));
+      if (chart) {
+        pendingCharts.delete(chart.id);
+        target.append(drawChart(chart));
+        continue;
       }
       const element = document.createElement(node.localName);
       copyAttributes(element, node, ['class', 'id', 'style', 'title', 'lang', 'dir', 'role']);
@@ -106,13 +350,16 @@ function richBootstrap({ html, actions, token, channel, writable, emptyLabel }) 
       }
       if (node.localName === 'input') {
         element.type = node.getAttribute('type');
+        const field = fieldById.get(node.getAttribute('name'));
+        if (field) bindControl(element, field);
         copyAttributes(element, node, ['name', 'value']);
+        if (field && !field.options && !element.hasAttribute('aria-label')) element.setAttribute('aria-label', field.label);
         if (node.hasAttribute('checked')) {
           element.setAttribute('checked', '');
           element.checked = true;
         }
         if (node.hasAttribute('disabled')) element.setAttribute('disabled', '');
-      } else if (node.localName === 'label') {
+      } else if (node.localName === 'label' || node.localName === 'output') {
         copyAttributes(element, node, ['for']);
       } else if (node.localName === 'details') {
         if (node.hasAttribute('open')) element.setAttribute('open', '');
@@ -127,6 +374,46 @@ function richBootstrap({ html, actions, token, channel, writable, emptyLabel }) 
   }
 
   copy(source.content.childNodes, root, 0);
+  for (const chart of pendingCharts.values()) root.append(drawChart(chart));
+  if (fields.length) {
+    root.append(...fields.filter(field => controls.get(field.id).length === 0).map(defaultField));
+    if (unplacedActions.size) {
+      const row = document.createElement('div');
+      row.className = 'dsh-actions';
+      row.append(...[...unplacedActions].map(actionButton));
+      root.append(row);
+    }
+  }
+
+  const viewControls = [...root.querySelectorAll('input, details')];
+  const isToggle = element => element.type === 'radio' || element.type === 'checkbox';
+  const readState = () => viewControls.map(element => (element.localName === 'details' ? element.open
+    : isToggle(element) ? element.checked : element.value.slice(0, limits.text)));
+  if (Array.isArray(state) && state.length === viewControls.length) {
+    viewControls.forEach((element, index) => {
+      const value = state[index];
+      if (element.localName === 'details') element.open = value === true;
+      else if (isToggle(element)) element.checked = value === true;
+      else if (typeof value === 'string') element.value = value;
+    });
+  }
+  function showOutputs() {
+    for (const output of root.querySelectorAll('output[for]')) {
+      const field = fieldById.get(output.getAttribute('for'));
+      if (field && !field.options) output.textContent = controls.get(field.id)[0].value;
+    }
+  }
+  let lastState = JSON.stringify(readState());
+  function reportState() {
+    showOutputs();
+    const next = readState();
+    const key = JSON.stringify(next);
+    if (key === lastState || next.length > limits.state) return;
+    lastState = key;
+    parent.postMessage({ channel, token, state: next }, '*');
+  }
+  showOutputs();
+  for (const type of ['input', 'change', 'toggle']) root.addEventListener(type, reportState, true);
   if (!root.textContent.trim()) {
     const empty = document.createElement('p');
     empty.textContent = emptyLabel;
@@ -158,47 +445,78 @@ function richBootstrap({ html, actions, token, channel, writable, emptyLabel }) 
   schedule();
 }
 
-function richDocument(preview, token, writable, emptyLabel, language = 'en') {
-  const payload = JSON.stringify({
+const THEME_STYLE = `:root { color-scheme: light dark; font: 14px system-ui, sans-serif;
+        --dsh-bg: Canvas; --dsh-surface: Canvas; --dsh-fg: CanvasText; --dsh-muted: GrayText;
+        --dsh-border: color-mix(in srgb, CanvasText 18%, transparent); --dsh-accent: light-dark(#257de0, #338ced);
+        --dsh-success: light-dark(#008a17, #0aac23); --dsh-warning: light-dark(#f2a600, #d28e05); --dsh-danger: light-dark(#ec4647, #eb6263); }`;
+const RICH_STYLE = `
+      :root { --dsh-series-1: light-dark(#257de0, #338ced); --dsh-series-2: light-dark(#f47230, #e76624);
+        --dsh-series-3: light-dark(#00b894, #00a888); --dsh-series-4: light-dark(#f2a600, #d28e05); }
+      .dsh-chart { margin: 12px 0; } .dsh-chart figcaption { font-weight: 600; margin-bottom: 4px; }
+      .dsh-chart-stage { position: relative; min-height: 200px; } .dsh-chart svg { display: block; }
+      .dsh-chart text { font: 11px system-ui, sans-serif; fill: var(--dsh-muted); }
+      .dsh-chart .dsh-value { fill: var(--dsh-fg); }
+      .dsh-grid, .dsh-zero { stroke: var(--dsh-border); } .dsh-zero { stroke: var(--dsh-muted); }
+      .dsh-band { fill: var(--dsh-fg); opacity: .06; } .dsh-dot { stroke: var(--dsh-bg); stroke-width: 2; }
+      .dsh-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--dsh-muted); }
+      .dsh-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-inline-end: 5px; }
+      .dsh-tooltip { position: absolute; top: 0; pointer-events: none; padding: 6px 8px; border-radius: 6px; font-size: 12px;
+        background: var(--dsh-bg); color: var(--dsh-fg); border: 1px solid var(--dsh-border); max-width: 100%; box-sizing: border-box; }
+      .dsh-chart-data { font-size: 12px; color: var(--dsh-muted); overflow-x: auto; }
+      .dsh-chart-data th, .dsh-chart-data td { padding: 3px 8px; text-align: end; font-variant-numeric: tabular-nums; }
+      .dsh-field { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 12px 0; padding: 0; border: 0; }
+      .dsh-field legend, .dsh-field > span { font-weight: 600; padding: 0; margin-bottom: 4px; }
+      .dsh-field input:not([type=radio], [type=checkbox]), .dsh-actions button { font: inherit; padding: 6px 10px; border-radius: 8px;
+        border: 1px solid var(--dsh-border); background: var(--dsh-bg); color: var(--dsh-fg); max-width: 100%; box-sizing: border-box; }
+      .dsh-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }`;
+
+function framePayload(preview, token, writable, emptyLabel, { theme = null, state = null } = {}) {
+  return JSON.stringify({
     html: preview.html,
     actions: preview.actions.map(({ id, label }) => ({ id, label })),
-    channel: CHANNEL, token, writable, emptyLabel,
+    fields: preview.fields ?? [], charts: preview.charts ?? [],
+    limits: { text: TEXT_VALUE_LIMIT, state: STATE_LIMIT },
+    channel: CHANNEL, token, writable, emptyLabel, theme, state,
   }).replaceAll('<', '\\u003c');
+}
+
+function richDocument(preview, token, writable, emptyLabel, language = 'en', view) {
+  const payload = framePayload(preview, token, writable, emptyLabel, view);
   const csp = "default-src 'none'; script-src 'nonce-" + token + "'; style-src 'unsafe-inline'; "
     + "img-src data:; font-src data:; media-src data:; base-uri 'none'; form-action 'none'";
   return `<!doctype html><html lang="${language === 'zh' ? 'zh' : 'en'}"><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="${csp}">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
-      :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+      ${THEME_STYLE}${RICH_STYLE}
       html, body { margin: 0; }
-      body { background: Canvas; color: CanvasText; overflow-wrap: anywhere; }
-      main { display: block; }
+      body { background: var(--dsh-bg); color: var(--dsh-fg); overflow-wrap: anywhere; }
+      main { display: flow-root; }
     </style></head><body><main></main><script nonce="${token}">
-      (${richBootstrap.toString()})(${payload});
+      const payload = ${payload};
+      (${themeBootstrap.toString()})(payload);
+      (${richBootstrap.toString()})(payload, ${chartElement.toString()});
     </script></body></html>`;
 }
 
-function frameDocument(preview, token, writable, emptyLabel, language = 'en') {
-  if (preview.kind === 'rich') return richDocument(preview, token, writable, emptyLabel, language);
-  const payload = JSON.stringify({
-    html: preview.html,
-    actions: preview.actions.map(({ id, label }) => ({ id, label })),
-    channel: CHANNEL, token, writable, emptyLabel,
-  }).replaceAll('<', '\\u003c');
+function frameDocument(preview, token, writable, emptyLabel, language = 'en', view = undefined) {
+  if (preview.kind === 'rich') return richDocument(preview, token, writable, emptyLabel, language, view);
+  const payload = framePayload(preview, token, writable, emptyLabel, view);
   const csp = `default-src 'none'; script-src 'nonce-${token}'; style-src 'nonce-${token}'; base-uri 'none'; form-action 'none'`;
   return `<!doctype html><html lang="${language === 'zh' ? 'zh' : 'en'}"><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="${csp}">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style nonce="${token}">
-      :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
-      body { margin: 0; padding: 12px; background: Canvas; color: CanvasText; overflow-wrap: anywhere; }
+      ${THEME_STYLE}
+      body { margin: 0; padding: 12px; background: var(--dsh-bg); color: var(--dsh-fg); overflow-wrap: anywhere; }
       h1, h2, h3, h4 { margin-block: .45em; } p { margin-block: .5em; }
       pre { white-space: pre-wrap; } table { border-collapse: collapse; max-width: 100%; }
-      td, th { padding: .35em .55em; border: 1px solid GrayText; text-align: start; }
+      td, th { padding: .35em .55em; border: 1px solid var(--dsh-border); text-align: start; }
       button { font: inherit; padding: .4em .75em; margin: .15em .4em .15em 0; }
     </style></head><body><main></main><script nonce="${token}">
-      (${previewBootstrap.toString()})(${payload});
+      const payload = ${payload};
+      (${themeBootstrap.toString()})(payload);
+      (${previewBootstrap.toString()})(payload);
     </script></body></html>`;
 }
 

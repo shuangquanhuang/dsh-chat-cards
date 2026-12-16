@@ -8,12 +8,12 @@ window.__ModuleLoader__.load({
       en: {
         open: 'Open HTML preview', close: 'Close preview', confirm: 'Send this message', cancel: 'Cancel',
         readOnly: 'This session is read-only.', sending: 'Sending…', queued: 'Queued',
-        failed: 'Couldn’t send. Try again.', empty: 'The preview contains no supported content.',
+        failed: 'Couldn’t send. Try again.', empty: 'The preview contains no supported content.', unset: '(not set)',
       },
       zh: {
         open: '打开 HTML 预览', close: '关闭预览', confirm: '发送这条消息', cancel: '取消',
         readOnly: '当前会话为只读。', sending: '正在发送…', queued: '已加入发送队列',
-        failed: '发送失败，请重试。', empty: '预览中没有可显示的内容。',
+        failed: '发送失败，请重试。', empty: '预览中没有可显示的内容。', unset: '（未填写）',
       },
     };
     const buttonStyle = {
@@ -35,11 +35,55 @@ window.__ModuleLoader__.load({
       return cards.get(turn) ?? EMPTY;
     }
 
+    const STATE_KEY = 'dsh-chat-preview:state:v1';
+    const STATE_CARDS = 50;
+    /** Control state of recent cards, oldest first. Storage is best effort; memory covers this page. */
+    const viewStates = new Map();
+    function readViewState(key) {
+      if (viewStates.has(key)) return viewStates.get(key);
+      try {
+        const saved = JSON.parse(window.localStorage.getItem(STATE_KEY));
+        return (Array.isArray(saved) ? saved : []).find(entry => Array.isArray(entry) && entry[0] === key)?.[1] ?? null;
+      } catch {
+        return null;
+      }
+    }
+    function writeViewState(key, state) {
+      viewStates.delete(key);
+      viewStates.set(key, state);
+      if (viewStates.size > STATE_CARDS) viewStates.delete(viewStates.keys().next().value);
+      try {
+        let saved = null;
+        try { saved = JSON.parse(window.localStorage.getItem(STATE_KEY)); } catch { /* Replace a damaged record. */ }
+        const others = (Array.isArray(saved) ? saved : []).filter(entry => Array.isArray(entry) && entry[0] !== key);
+        window.localStorage.setItem(STATE_KEY, JSON.stringify([...others, [key, state]].slice(-STATE_CARDS)));
+      } catch { /* Storage may be blocked or full. */ }
+    }
+
+    const THEME_TOKENS = {
+      '--dsh-bg': '--dsw-alias-bg-base', '--dsh-surface': '--dsw-alias-bg-module-platform',
+      '--dsh-fg': '--dsw-alias-label-primary', '--dsh-muted': '--dsw-alias-label-secondary',
+      '--dsh-border': '--dsw-alias-border-l2', '--dsh-success': '--dsw-alias-state-success-primary',
+      '--dsh-warning': '--dsw-alias-state-warn-primary', '--dsh-danger': '--dsw-alias-state-error-primary',
+      '--dsh-accent': '--dsw-alias-state-business-primary',
+    };
+    function readTheme() {
+      const body = window.document?.body;
+      if (!body) return null;
+      const style = window.getComputedStyle(body);
+      const vars = {};
+      for (const [name, token] of Object.entries(THEME_TOKENS)) {
+        const value = style.getPropertyValue(token).trim();
+        if (value) vars[name] = value;
+      }
+      return { scheme: body.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light', vars };
+    }
+
     function button(label, onClick, disabled = false, options = {}) {
       return h('button', { type: 'button', style: buttonStyle, onClick, disabled, ...options }, label);
     }
 
-    function HtmlFrame({ preview, writable, access, onAction, onResize, t, language, height }) {
+    function HtmlFrame({ preview, writable, access, onAction, onResize, t, language, height, stateKey }) {
       const iframe = useRef(null);
       const tokenRef = useRef(null);
       const tokenWritable = useRef(null);
@@ -50,21 +94,33 @@ window.__ModuleLoader__.load({
       }
       const token = tokenRef.current;
       const emptyLabel = t('empty');
-      const srcDoc = useMemo(() => frameDocument(preview, token, writable, emptyLabel, language),
-        [preview, token, writable, emptyLabel, language]);
+      const srcDoc = useMemo(() => frameDocument(preview, token, writable, emptyLabel, language,
+        { theme: readTheme(), state: readViewState(stateKey) }), [preview, token, writable, emptyLabel, language, stateKey]);
+      function sendTheme() {
+        iframe.current?.contentWindow?.postMessage({ channel: CHANNEL, token: tokenRef.current, theme: readTheme() }, '*');
+      }
+      useEffect(() => {
+        if (typeof window.MutationObserver !== 'function') return undefined;
+        const observer = new window.MutationObserver(sendTheme);
+        observer.observe(window.document.documentElement, { attributes: true });
+        observer.observe(window.document.body, { attributes: true });
+        return () => observer.disconnect();
+      }, []);
       useEffect(() => {
         function receive(event) {
           const frame = iframe.current?.contentWindow;
-          const action = readFrameAction(event, frame, token, preview.actions);
+          const action = readFrameAction(event, frame, token, preview.actions, preview.fields);
           if (action && access.getSnapshot() === true) onAction(action);
           const nextHeight = readFrameHeight(event, frame, token);
           if (nextHeight !== undefined) onResize?.(nextHeight);
+          const state = preview.kind === 'rich' ? readFrameState(event, frame, token) : undefined;
+          if (state) writeViewState(stateKey, state);
         }
         window.addEventListener('message', receive);
         return () => window.removeEventListener('message', receive);
-      }, [token, preview, access, onAction, onResize]);
+      }, [token, preview, access, onAction, onResize, stateKey]);
       return h('iframe', {
-        title: preview.title, ref: iframe, sandbox: 'allow-scripts', referrerPolicy: 'no-referrer', srcDoc,
+        title: preview.title, ref: iframe, sandbox: 'allow-scripts', referrerPolicy: 'no-referrer', srcDoc, onLoad: sendTheme,
         style: { display: 'block', width: '100%', height: preview.kind === 'rich' ? height : 240, border: 0, marginTop: 8 },
       });
     }
@@ -206,7 +262,7 @@ window.__ModuleLoader__.load({
             if (state === 'sending' || state === 'queued') return;
             returnFocus.current = trigger ?? openControl.current;
             setLastActionId(null);
-            updatePending(action);
+            updatePending({ ...action, message: composeMessage(action, preview.fields, t('unset')) });
           }
 
           return h('section', {
@@ -225,7 +281,7 @@ window.__ModuleLoader__.load({
               }, disabled, { key: action.id, 'aria-disabled': disabled });
             })),
           (isHtml || isRich) && h('div', { id: frameRegion, hidden: isHtml && !open }, (isRich || open) && h(HtmlFrame, { preview, writable, t,
-            access, height: frameHeight, onResize: isRich ? setFrameHeight : undefined,
+            access, height: frameHeight, stateKey: JSON.stringify([binding.sessionId, cardSeq]), onResize: isRich ? setFrameHeight : undefined,
             language: t('open') === dictionaries.zh.open ? 'zh' : 'en',
             onAction: selectAction })),
           pending && writable && h('div', null,

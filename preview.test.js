@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { apply } from './index.js';
-import { CHANNEL, TOOL_NAME, normalizePreview, collectPreviews, readFrameAction, readFrameHeight } from './protocol.js';
+import {
+  CHANNEL, TOOL_NAME, normalizePreview, collectPreviews, readFrameAction, readFrameHeight, readFrameState, composeMessage,
+} from './protocol.js';
 import { frameDocument } from './frame.js';
 
 const first = { id: 'summary', label: '摘要', message: '请给摘要' };
@@ -429,10 +431,16 @@ function createHost({ sessionId = 'session-1' } = {}) {
   };
 }
 
-function loadClient(react) {
+function memoryStorage() {
+  const values = new Map();
+  return { getItem: key => values.get(key) ?? null, setItem(key, value) { values.set(key, String(value)); } };
+}
+
+function loadClient(react, storage = memoryStorage()) {
   let plugin;
   const messageListeners = new Set();
   const fakeWindow = {
+    localStorage: storage,
     __ModuleLoader__: {
       load(definition) {
         plugin = definition.factory(() => react);
@@ -461,9 +469,9 @@ const dictionary = {
   failed: 'Couldn’t send. Try again.', empty: 'The preview contains no supported content.',
 };
 
-function mountPlugin({ sessionId = 'session-1', turn = { turn: 1, status: 'closed' }, seq = 2, entries = [] } = {}) {
+function mountPlugin({ sessionId = 'session-1', turn = { turn: 1, status: 'closed' }, seq = 2, entries = [], storage } = {}) {
   const runtime = createRenderRuntime();
-  const loaded = loadClient(runtime.react);
+  const loaded = loadClient(runtime.react, storage);
   const host = createHost({ sessionId });
   host.eventSource.replace(entries);
   const registrations = [];
@@ -1020,4 +1028,190 @@ test('rich previews render immediately, auto-size from validated frame messages,
   assert.equal(ui.host.promptCalls[0].mode, 'queue');
   assert.equal(ui.status(card()), `${ui.t('queued')} · ${first.label}`);
   assert.equal(ui.iframe(card()).props.style.height, 160);
+});
+
+const decision = {
+  version: 1, kind: 'rich', title: '部署参数', html: '<p>选择参数</p>', actions: [first],
+  fields: [
+    { id: 'region', label: '区域', type: 'choice', options: [{ value: 'sh', label: '上海' }, { value: 'bj', label: '北京' }] },
+    { id: 'checks', label: '检查项', type: 'multi', options: [{ value: 'test', label: '测试' }, { value: 'backup', label: '备份' }] },
+    { id: 'replicas', label: '副本数', type: 'number', min: 1, max: 9, step: 1 },
+    { id: 'note', label: '备注', type: 'text' },
+  ],
+};
+const decisionValues = { region: 'sh', checks: ['test', 'backup'], replicas: 3, note: '夜间执行' };
+const charted = {
+  version: 1, kind: 'rich', title: '趋势', html: '<p>趋势</p>', actions: [],
+  charts: [{ id: 'sales', type: 'bar', title: '销量', labels: ['一月', '二月'], series: [{ name: '门店', values: [3, -1.5] }] }],
+};
+
+test('the tool keeps the card in durable metadata and gives the model only a short receipt', async () => {
+  let tool;
+  apply({ tools: { register: registered => { tool = registered; } } });
+  const preview = await tool.execute({ ...decision, html: 'x'.repeat(64000) });
+  assert.deepEqual(tool.output.presentationMeta({}, preview), preview);
+  const [receipt] = tool.output.render({}, preview);
+  assert.ok(receipt.text.length < 400);
+  assert.ok(receipt.text.includes(decision.title));
+  assert.ok(!receipt.text.includes('xxxx'));
+});
+
+test('replay reads metadata, so a truncated result text cannot drop a native or dispatched card', () => {
+  const spilled = textParts('{"version":1\n\n[...]\n\n(Omitted 9 bytes. Full formatted result stored at: /x.txt.)');
+  const cards = collectPreviews([
+    makeEvent(1, 'tool/call', { turn: 1, callId: 'a', name: TOOL_NAME }),
+    makeEvent(2, 'tool/result', { turn: 1, meta: decision, message: { source: { callId: 'a' }, content: spilled } }, 'append'),
+    makeEvent(3, 'tool/ptc-dispatch', { turn: 1, name: TOOL_NAME, isError: false, meta: charted, content: spilled }),
+    makeEvent(4, 'tool/ptc-dispatch', { turn: 1, name: TOOL_NAME, isError: false, meta: { version: 9 }, content: spilled }),
+  ]);
+  assert.deepEqual(cards.get(1), [{ seq: 2, preview: decision }, { seq: 3, preview: charted }]);
+});
+
+test('replay recovers cards that older versions lost to truncation from the recorded call arguments', () => {
+  const spilled = textParts('{"ver\n\n[...]\n\n(Omitted 9 bytes. Full formatted result stored at: /x.txt. Use read.)');
+  const cards = collectPreviews([
+    makeEvent(1, 'tool/call', { turn: 1, callId: 'a', name: TOOL_NAME, arguments: JSON.stringify(choices) }),
+    makeEvent(2, 'tool/result', { turn: 1, message: { source: { callId: 'a' }, content: spilled } }, 'append'),
+    makeEvent(3, 'tool/ptc-dispatch', { turn: 1, name: TOOL_NAME, isError: false, arguments: choices, content: spilled }),
+    makeEvent(4, 'tool/result', { turn: 1, message: { source: { callId: 'a' }, content: textParts('broken') } }, 'append'),
+  ]);
+  assert.deepEqual(cards.get(1), [{ seq: 2, preview: choices }, { seq: 3, preview: choices }]);
+});
+
+test('fields and charts are validated and accepted only on rich previews', () => {
+  assert.deepEqual(normalizePreview(decision), decision);
+  assert.deepEqual(normalizePreview(charted), charted);
+  assert.equal(normalizePreview({ ...decision, kind: 'html' }), null);
+  assert.equal(normalizePreview({ ...charted, kind: 'html' }), null);
+  const field = patch => normalizePreview({ ...decision, fields: [{ ...decision.fields[0], ...patch }] });
+  assert.equal(field({ id: 'Bad id' }), null);
+  assert.equal(field({ type: 'password' }), null);
+  assert.equal(field({ options: [] }), null);
+  assert.equal(field({ options: [{ value: 'a', label: 'A' }, { value: 'a', label: 'B' }] }), null);
+  assert.equal(normalizePreview({ ...decision, fields: [decision.fields[0], decision.fields[0]] }), null);
+  assert.equal(normalizePreview({ ...decision, fields: [{ ...decision.fields[2], min: 10 }] }), null);
+  assert.equal(normalizePreview({ ...decision, fields: [{ ...decision.fields[2], step: 0 }] }), null);
+  assert.equal(normalizePreview({ ...decision, actions: [] }), null, 'fields need an action to submit them');
+  const chart = patch => normalizePreview({ ...charted, charts: [{ ...charted.charts[0], ...patch }] });
+  assert.equal(chart({ type: 'pie' }), null);
+  assert.equal(chart({ labels: ['一月'] }), null);
+  assert.equal(chart({ series: [{ name: '门店', values: [1, Infinity] }] }), null);
+  assert.equal(chart({ series: [] }), null);
+});
+
+test('frame values must match every declared field exactly', () => {
+  const frame = {};
+  const read = (values, extra = {}) => readFrameAction({
+    source: frame, origin: 'null', data: { channel: CHANNEL, token: 'nonce', action: first.id, values, ...extra },
+  }, frame, 'nonce', decision.actions, decision.fields);
+  assert.deepEqual(read(decisionValues), { ...first, values: decisionValues });
+  const empty = { region: null, checks: [], replicas: null, note: '' };
+  assert.deepEqual(read(empty).values, empty);
+  for (const patch of [{ region: 'xx' }, { checks: ['test', 'test'] }, { checks: 'test' }, { replicas: 10 }, { replicas: '3' },
+    { replicas: NaN }, { note: 'x'.repeat(201) }, { note: 'a\nb' }, { other: 1 }]) {
+    assert.equal(read({ ...decisionValues, ...patch }), undefined, JSON.stringify(patch));
+  }
+  const { note, ...missing } = decisionValues;
+  assert.equal(read(missing), undefined);
+  assert.equal(read(decisionValues, { extra: 1 }), undefined);
+  assert.equal(read(undefined), undefined);
+  assert.equal(readFrameAction({ source: frame, origin: 'null',
+    data: { channel: CHANNEL, token: 'nonce', action: first.id, values: {} } }, frame, 'nonce', choices.actions), undefined);
+});
+
+test('submitted values become readable lines under the declared message', () => {
+  const text = composeMessage({ ...first, values: decisionValues }, decision.fields, '未填写');
+  assert.equal(text, '请给摘要\n\n- 区域: 上海\n- 检查项: 测试, 备份\n- 副本数: 3\n- 备注: 夜间执行');
+  assert.ok(composeMessage({ ...first, values: { region: null, checks: [], replicas: 0, note: ' ' } }, decision.fields, '未填写')
+    .endsWith('- 区域: 未填写\n- 检查项: 未填写\n- 副本数: 0\n- 备注: 未填写'));
+  assert.equal(composeMessage(first, [], '未填写'), first.message);
+});
+
+test('frame control state is bounded and comes only from the bound frame', () => {
+  const frame = {};
+  const event = { source: frame, origin: 'null', data: { channel: CHANNEL, token: 'nonce', state: [true, 'abc'] } };
+  const read = candidate => readFrameState(candidate, frame, 'nonce');
+  assert.deepEqual(read(event), [true, 'abc']);
+  assert.equal(read({ ...event, source: {} }), undefined);
+  assert.equal(read({ ...event, origin: 'https://example.org' }), undefined);
+  for (const patch of [{ token: 'x' }, { extra: 1 }, { state: [1] }, { state: {} }, { state: ['x'.repeat(201)] },
+    { state: Array(401).fill(true) }]) assert.equal(read({ ...event, data: { ...event.data, ...patch } }), undefined);
+});
+
+function frameTools(ui, title) {
+  const card = () => ui.card(title);
+  const payload = () => ui.iframe(card()).props.srcDoc;
+  const token = () => payload().match(/"token":"([0-9a-f]+)"/)[1];
+  return { card, payload, send(data) {
+    ui.loaded.dispatchMessage({ source: ui.iframe(card()).dom.contentWindow, origin: 'null', data: { channel: CHANNEL, token: token(), ...data } });
+    ui.runtime.flush();
+  } };
+}
+
+test('a card sends the confirmed field values, exactly as shown, and only once', async () => {
+  const ui = mountPlugin({ entries: nativeCardEntries(decision) });
+  const { card, send } = frameTools(ui, decision.title);
+  send({ action: first.id });
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined, 'values are required on a card with fields');
+  send({ action: first.id, values: decisionValues });
+  const shown = composeMessage({ ...first, values: decisionValues }, decision.fields, ui.t('unset'));
+  assert.ok(ui.runtime.textOf(card()).includes(shown));
+  assert.equal(ui.host.promptCalls.length, 0);
+  ui.host.access.set(false);
+  ui.runtime.flush();
+  assert.ok(!ui.runtime.textOf(card()).includes(shown));
+  ui.host.access.set(true);
+  ui.runtime.flush();
+  assert.ok(!ui.runtime.textOf(card()).includes(shown));
+  send({ action: first.id, values: decisionValues });
+  ui.runtime.click(ui.button(card(), ui.t('confirm')));
+  await ui.settle();
+  assert.equal(ui.host.promptCalls[0].content[0].text, shown);
+  send({ action: first.id, values: { ...decisionValues, replicas: 4 } });
+  assert.equal(ui.button(card(), ui.t('confirm')), undefined);
+  assert.equal(ui.host.promptCalls.length, 1);
+});
+
+test('control state survives a reload per session and card, without reloading the open frame', () => {
+  const storage = memoryStorage();
+  const entries = nativeCardEntries(decision);
+  const ui = mountPlugin({ entries, storage });
+  const tools = frameTools(ui, decision.title);
+  const before = tools.payload();
+  assert.ok(before.includes('"state":null'));
+  tools.send({ state: [true, 'abc'] });
+  assert.equal(tools.payload(), before);
+  ui.runtime.unmount();
+  const reopened = mountPlugin({ entries, storage });
+  assert.ok(frameTools(reopened, decision.title).payload().includes('"state":[true,"abc"]'));
+  const other = mountPlugin({ entries, storage, sessionId: 'session-2' });
+  assert.ok(frameTools(other, decision.title).payload().includes('"state":null'));
+  const blocked = mountPlugin({ entries, storage: { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); } } });
+  const guarded = frameTools(blocked, decision.title);
+  assert.doesNotThrow(() => guarded.send({ state: [true] }));
+  blocked.host.access.set(false);
+  blocked.runtime.flush();
+  assert.ok(guarded.payload().includes('"state":[true]'), 'a rebuilt frame keeps the controls');
+});
+
+test('stored control state is capped to the most recent cards', () => {
+  const storage = memoryStorage();
+  for (let index = 0; index < 60; index++) {
+    const ui = mountPlugin({ entries: nativeCardEntries(decision), storage, sessionId: `s${index}` });
+    frameTools(ui, decision.title).send({ state: [true] });
+    ui.runtime.unmount();
+  }
+  const payload = id => frameTools(mountPlugin({ entries: nativeCardEntries(decision), storage, sessionId: id }), decision.title).payload();
+  assert.ok(payload('s59').includes('"state":[true]'));
+  assert.ok(payload('s0').includes('"state":null'));
+});
+
+test('rich frames receive fields, charts and the host theme without message bodies', () => {
+  const theme = { scheme: 'dark', vars: { '--dsh-bg': '#111' } };
+  const document = frameDocument({ ...decision, charts: charted.charts }, 'abcdef', true, 'Empty', 'zh', { theme, state: ['</script>'] });
+  assert.ok(document.includes('"fields":[{"id":"region"'));
+  assert.ok(document.includes('"charts":[{"id":"sales"'));
+  assert.ok(document.includes('"scheme":"dark"'));
+  assert.equal(document.match(/<\/script>/g)?.length, 1);
+  assert.ok(!document.includes(first.message));
 });
