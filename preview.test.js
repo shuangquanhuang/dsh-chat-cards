@@ -1651,3 +1651,11 @@ test('ids may use underscores, which models write by habit, and still round-trip
   assert.match(frameDocument(card, 'abcdef', true, 'Empty', 'zh'), /\.dsh-body > \.dsh-row \{ flex-wrap: wrap/);
   for (const id of ['_a', 'A', 'a:b', 'a b', 'a"b', 'a'.repeat(33)]) assert.equal(normalizePreview({ ...choices, actions: [{ ...first, id }, second] }), null);
 });
+
+test('the README installs the current version by its own address', () => {
+  // pnpm remembers what an unchanged address held, so a "latest" address never updates an installed copy.
+  const read = name => readFileSync(new URL(name, import.meta.url), 'utf8');
+  const { version } = JSON.parse(read('./package.json'));
+  const links = read('./README.md').match(/https:\S+\/dsh-chat-cards\.tgz/g);
+  assert.deepEqual(links, [`https://github.com/shuangquanhuang/dsh-chat-cards/releases/download/v${version}/dsh-chat-cards.tgz`]);
+});

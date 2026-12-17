@@ -13,12 +13,14 @@
 需要 DSH 0.3.0-rc.2 或更高版本。桌面版用户运行：
 
 ```bash
-dsh plugin --profile desktop add https://github.com/shuangquanhuang/dsh-chat-cards/releases/latest/download/dsh-chat-cards.tgz
+dsh plugin --profile desktop add https://github.com/shuangquanhuang/dsh-chat-cards/releases/download/v1.3.0/dsh-chat-cards.tgz
 ```
 
 网页版把 `desktop` 换成你的 profile 名称，通常是 `web`。安装后重启 DSH，然后对模型说“用卡片画一张组织架构图”。
 
-更新时重新运行同一条命令。卸载：
+更新时，在 [Releases](https://github.com/shuangquanhuang/dsh-chat-cards/releases) 查看最新版本号，替换上面安装命令里的版本号，重新运行后重启 DSH。不要用 `latest` 地址更新：地址不变时，DSH 会继续使用已安装的旧版本。
+
+卸载：
 
 ```bash
 dsh plugin --profile desktop remove dsh-chat-cards
